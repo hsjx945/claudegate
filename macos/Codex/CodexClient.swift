@@ -1,0 +1,866 @@
+import AppKit
+import Darwin
+import Foundation
+
+enum JSONValue: Decodable, Sendable {
+    case object([String: JSONValue])
+    case array([JSONValue])
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let value = try? container.decode(Bool.self) {
+            self = .bool(value)
+        } else if let value = try? container.decode(Double.self) {
+            self = .number(value)
+        } else if let value = try? container.decode(String.self) {
+            self = .string(value)
+        } else if let value = try? container.decode([JSONValue].self) {
+            self = .array(value)
+        } else {
+            self = .object(try container.decode([String: JSONValue].self))
+        }
+    }
+
+    var objectValue: [String: JSONValue]? {
+        guard case let .object(value) = self else { return nil }
+        return value
+    }
+
+    var arrayValue: [JSONValue]? {
+        guard case let .array(value) = self else { return nil }
+        return value
+    }
+
+    var stringValue: String? {
+        guard case let .string(value) = self else { return nil }
+        return value
+    }
+
+    var doubleValue: Double? {
+        guard case let .number(value) = self else { return nil }
+        return value
+    }
+
+    var intValue: Int? {
+        guard let value = doubleValue,
+              value.isFinite,
+              value >= Double(Int.min),
+              value <= Double(Int.max)
+        else {
+            return nil
+        }
+        return Int(exactly: value)
+    }
+
+    var boolValue: Bool? {
+        guard case let .bool(value) = self else { return nil }
+        return value
+    }
+
+    subscript(key: String) -> JSONValue? { objectValue?[key] }
+}
+
+private struct RPCRemoteError: Decodable, Sendable {
+    let code: Int?
+    let message: String
+}
+
+private struct RPCEnvelope: Decodable, Sendable {
+    let id: Int?
+    let method: String?
+    let params: JSONValue?
+    let result: JSONValue?
+    let error: RPCRemoteError?
+}
+
+private final class LinePump: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var lines: [Data] = []
+    private var waiters: [CheckedContinuation<Data?, any Error>] = []
+    private var isFinished = false
+
+    init(handle: FileHandle) {
+        handle.readabilityHandler = { [weak self] readable in
+            guard let self else { return }
+            let data = readable.availableData
+            guard !data.isEmpty else {
+                self.finish()
+                return
+            }
+            self.consume(data)
+        }
+    }
+
+    private func consume(_ data: Data) {
+        lock.lock()
+        buffer.append(data)
+        var parsedLines: [Data] = []
+        while let newline = buffer.firstIndex(of: 0x0A) {
+            let line = Data(buffer[..<newline])
+            buffer.removeSubrange(...newline)
+            if !line.isEmpty { parsedLines.append(line) }
+        }
+        lock.unlock()
+        for line in parsedLines {
+            deliver(line)
+        }
+    }
+
+    func next() async throws -> Data? {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            if !lines.isEmpty {
+                let line = lines.removeFirst()
+                lock.unlock()
+                continuation.resume(returning: line)
+            } else if isFinished {
+                lock.unlock()
+                continuation.resume(returning: nil)
+            } else {
+                waiters.append(continuation)
+                lock.unlock()
+            }
+        }
+    }
+
+    private func deliver(_ line: Data) {
+        lock.lock()
+        if !waiters.isEmpty {
+            let waiter = waiters.removeFirst()
+            lock.unlock()
+            waiter.resume(returning: line)
+        } else {
+            lines.append(line)
+            lock.unlock()
+        }
+    }
+
+    func finish() {
+        lock.lock()
+        let tail = buffer
+        buffer.removeAll()
+        isFinished = true
+        let pending = waiters
+        waiters.removeAll()
+        lock.unlock()
+        if !tail.isEmpty { deliver(tail) }
+        pending.forEach { $0.resume(returning: nil) }
+    }
+}
+
+private final class StderrDrain: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tail = Data()
+    private let maximumBytes = 4_096
+
+    init(handle: FileHandle) {
+        handle.readabilityHandler = { [weak self] readable in
+            guard let self else { return }
+            let data = readable.availableData
+            guard !data.isEmpty else { return }
+            self.lock.lock()
+            self.tail.append(data)
+            if self.tail.count > self.maximumBytes {
+                self.tail.removeFirst(self.tail.count - self.maximumBytes)
+            }
+            self.lock.unlock()
+        }
+    }
+}
+
+// Own the duplicated descriptor independently of Foundation's FileHandle state.
+// A closed child stdin must become a Swift error, never SIGPIPE or a write
+// through the Foundation FileHandle implementation implicated in crash reports.
+final class RPCInputWriter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var descriptor: Int32
+
+    init(handle: FileHandle) throws {
+        let descriptor = fcntl(handle.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+        guard descriptor >= 0 else { throw CodexClientError.connectionClosed }
+        guard fcntl(descriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            Darwin.close(descriptor)
+            throw CodexClientError.connectionClosed
+        }
+        self.descriptor = descriptor
+    }
+
+    deinit { close() }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard descriptor >= 0 else { return }
+        Darwin.close(descriptor)
+        descriptor = -1
+    }
+
+    func write(_ data: Data) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard descriptor >= 0 else { throw CodexClientError.connectionClosed }
+        try data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let count = Darwin.write(descriptor, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { throw CodexClientError.connectionClosed }
+                offset += count
+            }
+        }
+    }
+}
+
+private actor JSONRPCSession {
+    private let process: Process
+    private let input: RPCInputWriter
+    private let output: FileHandle
+    private let errorOutput: FileHandle
+    private let pump: LinePump
+    private let stderrDrain: StderrDrain
+    private let decoder = JSONDecoder()
+    private let encoder = JSONSerialization.self
+    private var didTimeout = false
+    private var stopTask: Task<Void, Never>?
+
+    init(executableURL: URL, profileHome: URL) throws {
+        let process = Process()
+        let inputPipe = Pipe()
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+        process.executableURL = executableURL
+        process.arguments = ["app-server", "--stdio"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["CODEX_HOME"] = profileHome.path
+        process.environment = environment
+        process.standardInput = inputPipe
+        process.standardOutput = outputPipe
+        process.standardError = errorPipe
+
+        let pump = LinePump(handle: outputPipe.fileHandleForReading)
+        let stderrDrain = StderrDrain(handle: errorPipe.fileHandleForReading)
+        self.process = process
+        input = try RPCInputWriter(handle: inputPipe.fileHandleForWriting)
+        output = outputPipe.fileHandleForReading
+        errorOutput = errorPipe.fileHandleForReading
+        self.pump = pump
+        self.stderrDrain = stderrDrain
+
+        do {
+            try process.run()
+            try inputPipe.fileHandleForWriting.close()
+        } catch {
+            input.close()
+            output.readabilityHandler = nil
+            errorOutput.readabilityHandler = nil
+            if process.isRunning { process.terminate() }
+            throw CodexClientError.processLaunchFailed(error.localizedDescription)
+        }
+    }
+
+    func initialize(timeout: Duration) async throws {
+        try send([
+            "method": "initialize",
+            "id": 0,
+            "params": [
+                "clientInfo": [
+                    "name": "codex_account_switcher",
+                    "title": "Codex Account Switcher",
+                    "version": "0.2.2",
+                ],
+            ],
+        ])
+        _ = try await response(id: 0, timeout: timeout)
+        try send(["method": "initialized", "params": [:]])
+    }
+
+    func request(
+        method: String,
+        id: Int,
+        params: [String: Any] = [:],
+        timeout: Duration
+    ) async throws -> JSONValue {
+        try send(["method": method, "id": id, "params": params])
+        let envelope = try await response(id: id, timeout: timeout)
+        if let error = envelope.error {
+            throw CodexClientError.remoteError(code: error.code, message: error.message)
+        }
+        guard let result = envelope.result else { throw CodexClientError.malformedResponse }
+        return result
+    }
+
+    func notification(method: String, timeout: Duration) async throws -> JSONValue {
+        let envelope = try await receive(
+            where: { $0.method == method && $0.id == nil },
+            timeout: timeout
+        )
+        return envelope.params ?? .object([:])
+    }
+
+    func stop() async {
+        if let stopTask {
+            await stopTask.value
+            return
+        }
+        output.readabilityHandler = nil
+        errorOutput.readabilityHandler = nil
+        input.close()
+        pump.finish()
+        let cleanup = Task.detached(priority: .utility) { [process] in
+            guard process.isRunning else { return }
+            process.terminate()
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .milliseconds(250))
+            while process.isRunning, clock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            if process.isRunning {
+                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+            }
+            // Do not use waitUntilExit on Swift's cooperative executor: its
+            // Foundation run loop can miss exit delivery under concurrent load.
+            while process.isRunning {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        stopTask = cleanup
+        await cleanup.value
+    }
+
+    private func response(id: Int, timeout: Duration) async throws -> RPCEnvelope {
+        try await receive(where: { $0.id == id }, timeout: timeout)
+    }
+
+    private func receive(
+        where predicate: @escaping @Sendable (RPCEnvelope) -> Bool,
+        timeout: Duration
+    ) async throws -> RPCEnvelope {
+        didTimeout = false
+        let timeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+                await self?.triggerTimeout()
+            } catch {
+                // Cancellation means a response arrived before the deadline.
+            }
+        }
+        defer { timeoutTask.cancel() }
+
+        while let line = try await nextLine() {
+            let message: RPCEnvelope
+            do {
+                message = try decoder.decode(RPCEnvelope.self, from: line)
+            } catch {
+                throw CodexClientError.malformedResponse
+            }
+            if let error = message.error, message.id != nil {
+                throw CodexClientError.remoteError(code: error.code, message: error.message)
+            }
+            if predicate(message) { return message }
+        }
+        if didTimeout { throw CodexClientError.timeout }
+        throw CodexClientError.connectionClosed
+    }
+
+    private func triggerTimeout() {
+        didTimeout = true
+        output.readabilityHandler = nil
+        errorOutput.readabilityHandler = nil
+        if process.isRunning { process.terminate() }
+        pump.finish()
+    }
+
+    private func nextLine() async throws -> Data? {
+        try await pump.next()
+    }
+
+    private func send(_ object: [String: Any]) throws {
+        guard JSONSerialization.isValidJSONObject(object) else {
+            throw CodexClientError.malformedResponse
+        }
+        var data = try JSONSerialization.data(withJSONObject: object)
+        data.append(0x0A)
+        try input.write(data)
+    }
+}
+
+struct CodexExecutableLocator: Sendable {
+    let explicitURL: URL?
+
+    init(explicitURL: URL? = nil) {
+        self.explicitURL = explicitURL
+    }
+
+    func locate() throws -> URL {
+        if let explicitURL, isExecutable(explicitURL.path) {
+            return explicitURL
+        }
+        let environment = ProcessInfo.processInfo.environment
+        if let override = environment["CODEX_SWITCHER_CODEX_PATH"], isExecutable(override) {
+            return URL(fileURLWithPath: override)
+        }
+        if let bundled = Bundle.main.url(forAuxiliaryExecutable: "codex"), isExecutable(bundled.path) {
+            return bundled
+        }
+
+        let knownPaths = [
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "/Applications/Codex.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+            "/Applications/ChatGPT.app/Contents/Resources/codex",
+            "/Applications/Codex.app/Contents/Resources/codex",
+        ]
+        if let path = knownPaths.first(where: isExecutable) {
+            return URL(fileURLWithPath: path)
+        }
+
+        if let path = environment["PATH"]?
+            .split(separator: ":")
+            .map({ String($0) + "/codex" })
+            .first(where: isExecutable)
+        {
+            return URL(fileURLWithPath: path)
+        }
+        throw CodexClientError.executableNotFound
+    }
+
+    private func isExecutable(_ path: String) -> Bool {
+        FileManager.default.isExecutableFile(atPath: path)
+    }
+}
+
+protocol WeeklyUsageReading: Sendable {
+    func readWeeklyUsage(profileHome: URL) async throws -> WeeklyUsage
+}
+
+protocol TokenActivityReading: Sendable {
+    func readTokenActivity(profileHome: URL) async throws -> TokenActivity
+}
+
+protocol WarmupServicing: Sendable {
+    func warmup(profileHome: URL) async throws -> String
+}
+
+protocol DesktopTaskStateReading: Sendable {
+    func readDesktopTaskState(profileHome: URL) async throws -> DesktopTaskState
+}
+
+protocol LoginServicing: Sendable {
+    func login(profileHome: URL) async throws -> AccountIdentity
+}
+
+struct CodexClient: CodexIdentityReading, WeeklyUsageReading, TokenActivityReading, LoginServicing,
+    WarmupServicing, DesktopTaskStateReading
+{
+    let locator: CodexExecutableLocator
+    let requestTimeout: Duration
+
+    init(locator: CodexExecutableLocator = .init(), requestTimeout: Duration = .seconds(20)) {
+        self.locator = locator
+        self.requestTimeout = requestTimeout
+    }
+
+    func readIdentity(profileHome: URL) async throws -> AccountIdentity {
+        let result = try await withSession(profileHome: profileHome) { session in
+            try await session.request(
+                method: "account/read",
+                id: 1,
+                params: ["refreshToken": false],
+                timeout: requestTimeout
+            )
+        }
+        var identity = try parseIdentity(result)
+        // Current account/read responses can omit accountId. The installed CLI's
+        // file store still carries the stable workspace/account identity.
+        if identity.accountID == nil,
+           let data = try? Data(contentsOf: profileHome.appending(path: "auth.json")),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let tokens = object["tokens"] as? [String: Any],
+           let id = tokens["account_id"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            identity = AccountIdentity(accountID: id, email: identity.email, planType: identity.planType)
+        }
+        return identity
+    }
+
+    func readWeeklyUsage(profileHome: URL) async throws -> WeeklyUsage {
+        let result = try await withSession(profileHome: profileHome) { session in
+            try await session.request(
+                method: "account/rateLimits/read",
+                id: 1,
+                timeout: requestTimeout
+            )
+        }
+        var usage = try WeeklyUsageNormalizer.normalize(parseWindows(result))
+        let bucket = result["rateLimitsByLimitId"]?.objectValue?["codex"] ?? result["rateLimits"]
+        if bucket?["rateLimitReachedType"]?.stringValue == "workspace_member_credits_depleted" {
+            usage.workspaceDepleted = true
+        }
+        return usage
+    }
+
+    /// Dispatch uses one verified quota bucket, never a merged display snapshot.
+    func readAutomationUsage(profileHome: URL) async throws -> WeeklyUsage {
+        let result = try await withSession(profileHome: profileHome) { session in
+            try await session.request(method: "account/rateLimits/read", id: 1, timeout: requestTimeout)
+        }
+        let bucket: JSONValue
+        if let buckets = result["rateLimitsByLimitId"]?.objectValue, !buckets.isEmpty {
+            guard let codex = buckets["codex"] else { throw CodexClientError.malformedResponse }
+            bucket = codex
+        } else {
+            guard let value = result["rateLimits"], value.objectValue != nil else { throw CodexClientError.malformedResponse }
+            bucket = value
+        }
+        guard bucket["spendControlReached"]?.boolValue != true,
+              bucket["individualLimit"] == nil || bucket["individualLimit"]?.isNull == true,
+              bucket["rateLimitReachedType"] == nil || bucket["rateLimitReachedType"]?.isNull == true else {
+            throw CodexClientError.weeklyUsageUnavailable
+        }
+        let present = [bucket["primary"], bucket["secondary"]].compactMap { $0 }.filter { !$0.isNull }
+        let windows = present.compactMap { parseWindow($0) }
+        guard !windows.isEmpty, windows.count == present.count, windows.allSatisfy({
+            $0.usedPercent.isFinite && (0...100).contains($0.usedPercent) && ($0.resetsAt ?? 0) > 0
+        }) else { throw CodexClientError.malformedResponse }
+        return try WeeklyUsageNormalizer.normalize(windows)
+    }
+
+    func readTokenActivity(profileHome: URL) async throws -> TokenActivity {
+        let result = try await withSession(profileHome: profileHome) { session in
+            try await session.request(
+                method: "account/usage/read",
+                id: 1,
+                timeout: requestTimeout
+            )
+        }
+        guard let buckets = result["dailyUsageBuckets"]?.arrayValue else {
+            throw CodexClientError.tokenActivityUnavailable
+        }
+        let daily = buckets.compactMap { value -> DailyTokenUsage? in
+            guard let startDate = value["startDate"]?.stringValue,
+                  let tokens = value["tokens"]?.intValue
+            else { return nil }
+            return DailyTokenUsage(startDate: startDate, tokens: max(tokens, 0))
+        }
+        guard daily.count == buckets.count else { throw CodexClientError.malformedResponse }
+        return TokenActivity(
+            dailyBuckets: daily.sorted { $0.startDate < $1.startDate },
+            modelBreakdown: [],
+            localModelCoverageStartedAt: nil
+        )
+    }
+
+    func readDesktopTaskState(profileHome: URL) async throws -> DesktopTaskState {
+        try await withSession(profileHome: profileHome) { session in
+            var cursor: String?
+            var requestID = 1
+            var activeCount = 0
+            var sawNotLoaded = false
+
+            for _ in 0..<20 {
+                let result: JSONValue
+                if let cursor {
+                    result = try await session.request(
+                        method: "thread/list",
+                        id: requestID,
+                        params: [
+                            "limit": 100,
+                            "sortKey": "recency_at",
+                            "sortDirection": "desc",
+                            "archived": false,
+                            "cursor": cursor,
+                        ],
+                        timeout: requestTimeout
+                    )
+                } else {
+                    result = try await session.request(
+                        method: "thread/list",
+                        id: requestID,
+                        params: [
+                            "limit": 100,
+                            "sortKey": "recency_at",
+                            "sortDirection": "desc",
+                            "archived": false,
+                        ],
+                        timeout: requestTimeout
+                    )
+                }
+                requestID += 1
+                guard let threads = result["data"]?.arrayValue else { return .unknown }
+                for thread in threads {
+                    guard let status = thread["status"]?["type"]?.stringValue else { return .unknown }
+                    switch status {
+                    case "active":
+                        activeCount += 1
+                    case "idle":
+                        break
+                    case "notLoaded":
+                        sawNotLoaded = true
+                    case "systemError":
+                        return .unknown
+                    default:
+                        return .unknown
+                    }
+                }
+                guard let nextCursor = result["nextCursor"] else {
+                    if activeCount > 0 { return .active(count: activeCount) }
+                    return sawNotLoaded ? .unknown : .idle
+                }
+                switch nextCursor {
+                case .null:
+                    if activeCount > 0 { return .active(count: activeCount) }
+                    return sawNotLoaded ? .unknown : .idle
+                case let .string(value) where !value.isEmpty:
+                    cursor = value
+                default:
+                    return .unknown
+                }
+            }
+            return .unknown
+        }
+    }
+
+    func warmup(profileHome: URL) async throws -> String {
+        try await warmup(profileHome: profileHome, authorize: {})
+    }
+
+    func warmup(profileHome: URL, authorize: @escaping @Sendable () async throws -> Void) async throws -> String {
+        let model = try await preferredWarmupModel(profileHome: profileHome)
+        let executable = try locator.locate()
+        let workingDirectory = FileManager.default.temporaryDirectory.appending(
+            path: "codex-switcher-warmup-\(UUID().uuidString)",
+            directoryHint: .isDirectory
+        )
+        try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: workingDirectory) }
+
+        let process = Process()
+        process.executableURL = executable
+        process.currentDirectoryURL = workingDirectory
+        process.arguments = [
+            "exec",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "--model", model,
+            "--sandbox", "read-only",
+            "--color", "never",
+            "Reply with READY only. Do not use tools.",
+        ]
+        var environment = ProcessInfo.processInfo.environment
+        environment["CODEX_HOME"] = profileHome.path
+        process.environment = environment
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        // Model discovery can take time. Revalidate immediately before starting exec.
+        try await authorize()
+        try Task.checkCancellation()
+        do {
+            try process.run()
+        } catch {
+            throw CodexClientError.processLaunchFailed(error.localizedDescription)
+        }
+        let status: Int32
+        do {
+            guard let exitedStatus = try await waitForProcessExit(process, timeout: requestTimeout) else {
+                await terminateWarmupProcess(process)
+                throw CodexClientError.timeout
+            }
+            status = exitedStatus
+        } catch is CancellationError {
+            await terminateWarmupProcess(process)
+            throw CancellationError()
+        } catch {
+            await terminateWarmupProcess(process)
+            throw error
+        }
+        guard status == 0 else {
+            throw CodexClientError.warmupFailed("codex exec exited with status \(status)")
+        }
+        return model
+    }
+
+    func login(profileHome: URL) async throws -> AccountIdentity {
+        let executable = try locator.locate()
+        let session = try JSONRPCSession(executableURL: executable, profileHome: profileHome)
+        return try await withTaskCancellationHandler {
+            do {
+                try await session.initialize(timeout: requestTimeout)
+                let start = try await session.request(
+                    method: "account/login/start",
+                    id: 1,
+                    params: [
+                        "type": "chatgpt",
+                        "useHostedLoginSuccessPage": true,
+                        "appBrand": "codex",
+                    ],
+                    timeout: requestTimeout
+                )
+                guard let authURLString = start["authUrl"]?.stringValue,
+                      let authURL = URL(string: authURLString)
+                else {
+                    throw CodexClientError.malformedResponse
+                }
+                let opened = await MainActor.run { NSWorkspace.shared.open(authURL) }
+                guard opened else { throw CodexClientError.loginFailed("The sign-in page could not be opened.") }
+
+                let completion = try await session.notification(
+                    method: "account/login/completed",
+                    timeout: .seconds(600)
+                )
+                guard completion["success"]?.boolValue == true else {
+                    throw CodexClientError.loginFailed(
+                        completion["error"]?.stringValue ?? "The sign-in did not complete."
+                    )
+                }
+                let identityValue = try await session.request(
+                    method: "account/read",
+                    id: 2,
+                    params: ["refreshToken": false],
+                    timeout: requestTimeout
+                )
+                let identity = try parseIdentity(identityValue)
+                await session.stop()
+                return identity
+            } catch {
+                await session.stop()
+                if Task.isCancelled { throw CancellationError() }
+                throw error
+            }
+        } onCancel: {
+            Task { await session.stop() }
+        }
+    }
+
+    private func withSession<T: Sendable>(
+        profileHome: URL,
+        operation: (JSONRPCSession) async throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let executable = try locator.locate()
+        let session = try JSONRPCSession(executableURL: executable, profileHome: profileHome)
+        return try await withTaskCancellationHandler {
+            do {
+                try Task.checkCancellation()
+                try await session.initialize(timeout: requestTimeout)
+                try Task.checkCancellation()
+                let result = try await operation(session)
+                try Task.checkCancellation()
+                await session.stop()
+                return result
+            } catch {
+                await session.stop()
+                if Task.isCancelled { throw CancellationError() }
+                throw error
+            }
+        } onCancel: {
+            // Wake the pending pipe read immediately so a cancelled background
+            // query releases the account gate without waiting for its timeout.
+            Task { await session.stop() }
+        }
+    }
+
+    private func parseIdentity(_ value: JSONValue) throws -> AccountIdentity {
+        guard let account = value["account"]?.objectValue else {
+            throw CodexClientError.identityUnavailable
+        }
+        let accountID = [
+            account["accountId"]?.stringValue,
+            account["accountID"]?.stringValue,
+            account["chatgptAccountId"]?.stringValue,
+            account["id"]?.stringValue,
+        ].compactMap(normalizedIdentityValue).first
+        let email = normalizedIdentityValue(account["email"]?.stringValue)
+        let planType = normalizedIdentityValue(account["planType"]?.stringValue)
+        guard accountID != nil || email != nil else {
+            throw CodexClientError.identityUnavailable
+        }
+        return AccountIdentity(accountID: accountID, email: email, planType: planType)
+    }
+
+    private func normalizedIdentityValue(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    private func preferredWarmupModel(profileHome: URL) async throws -> String {
+        let result = try await withSession(profileHome: profileHome) { session in
+            try await session.request(
+                method: "model/list",
+                id: 1,
+                params: ["limit": 100, "includeHidden": false],
+                timeout: requestTimeout
+            )
+        }
+        let models = (result["data"]?.arrayValue ?? []).compactMap {
+            $0["model"]?.stringValue ?? $0["id"]?.stringValue
+        }
+        guard !models.isEmpty else { throw CodexClientError.warmupFailed("No available model was returned.") }
+        let preferredMarkers = ["luna", "spark", "mini"]
+        for marker in preferredMarkers {
+            if let model = models.first(where: { $0.localizedCaseInsensitiveContains(marker) }) {
+                return model
+            }
+        }
+        throw CodexClientError.warmupFailed("No verified small model is available.")
+    }
+
+    private func parseWindows(_ value: JSONValue) -> [RateLimitWindow] {
+        // app-server mirrors the default bucket in both fields. Never merge
+        // unrelated product windows or count the same monthly limit twice.
+        guard let bucket = value["rateLimitsByLimitId"]?.objectValue?["codex"] ?? value["rateLimits"] else { return [] }
+        return [bucket["primary"], bucket["secondary"]].compactMap(parseWindow)
+    }
+
+    private func parseWindow(_ value: JSONValue?) -> RateLimitWindow? {
+        guard let value,
+              let used = value["usedPercent"]?.doubleValue,
+              let duration = value["windowDurationMins"]?.intValue
+                ?? value["durationMinutes"]?.intValue
+        else {
+            return nil
+        }
+        return RateLimitWindow(
+            usedPercent: used,
+            windowDurationMins: duration,
+            resetsAt: value["resetsAt"]?.doubleValue
+        )
+    }
+
+    private func waitForProcessExit(_ process: Process, timeout: Duration) async throws -> Int32? {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while process.isRunning {
+            try Task.checkCancellation()
+            guard clock.now < deadline else { return nil }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        return process.terminationStatus
+    }
+
+    private func terminateWarmupProcess(_ process: Process) async {
+        await Task.detached(priority: .utility) {
+            guard process.isRunning else { return }
+            process.terminate()
+            Self.waitForProcessExitSynchronously(process, timeout: 0.25)
+            guard process.isRunning else { return }
+            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+            Self.waitForProcessExitSynchronously(process, timeout: 0.25)
+        }.value
+    }
+
+    private static func waitForProcessExitSynchronously(_ process: Process, timeout: TimeInterval) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
+}

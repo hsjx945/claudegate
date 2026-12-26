@@ -29,6 +29,48 @@ export interface GuardEventRecord {
   process: string;
 }
 
+export interface CleanupItemRecord {
+  id?: number;
+  runId: string;
+  itemId: string;
+  scope: string;
+  itemName: string;
+  targetPath: string;
+  action: string;
+  estimatedBytes: number;
+  status: "succeeded" | "failed" | "skipped" | "canceled";
+  errorCode: string;
+  errorMessage: string;
+}
+
+export interface CleanupRunRecord {
+  runId: string;
+  planId: string | null;
+  scanId: string | null;
+  source: "cleaner" | "legacy_cache" | "empty_trash";
+  startedAt: string;
+  finishedAt: string | null;
+  status: "running" | "completed" | "partial" | "failed" | "canceled" | "interrupted";
+  totalTargets: number;
+  succeededCount: number;
+  failedCount: number;
+  skippedCount: number;
+  canceledCount: number;
+  purgedEstimatedBytes: number;
+  trashedEstimatedBytes: number;
+  diskBeforeAvailable: number | null;
+  diskAfterAvailable: number | null;
+  observedVolumeDelta: number | null;
+  items: CleanupItemRecord[];
+}
+
+export interface CleanupHistorySummary {
+  runs: CleanupRunRecord[];
+  totalRuns: number;
+  totalPurgedEstimatedBytes: number;
+  totalTrashedEstimatedBytes: number;
+}
+
 export interface TrafficStatsSummary {
   rangeHours: number;
   totalUpBytes: number;
@@ -80,8 +122,7 @@ export class Store {
   private db: DatabaseSync;
 
   constructor(dbPath?: string) {
-    const dir = ensureDataDir();
-    const file = dbPath || path.join(dir, "claudeban.db");
+    const file = dbPath || path.join(ensureDataDir(), "claudeban.db");
     this.db = new DatabaseSync(file);
     this.init();
   }
@@ -122,6 +163,44 @@ export class Store {
       );
 
       CREATE INDEX IF NOT EXISTS idx_guard_events_ts ON guard_events(ts DESC);
+
+      CREATE TABLE IF NOT EXISTS cleanup_runs (
+        run_id TEXT PRIMARY KEY,
+        plan_id TEXT,
+        scan_id TEXT,
+        source TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        status TEXT NOT NULL,
+        total_targets INTEGER NOT NULL DEFAULT 0,
+        succeeded_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        canceled_count INTEGER NOT NULL DEFAULT 0,
+        purged_estimated_bytes INTEGER NOT NULL DEFAULT 0,
+        trashed_estimated_bytes INTEGER NOT NULL DEFAULT 0,
+        disk_before_available INTEGER,
+        disk_after_available INTEGER,
+        observed_volume_delta INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS cleanup_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        item_name TEXT NOT NULL,
+        target_path TEXT NOT NULL,
+        action TEXT NOT NULL,
+        estimated_bytes INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        error_code TEXT NOT NULL DEFAULT '',
+        error_message TEXT NOT NULL DEFAULT '',
+        FOREIGN KEY (run_id) REFERENCES cleanup_runs(run_id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_cleanup_runs_started_at ON cleanup_runs(started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_cleanup_items_run_id ON cleanup_items(run_id);
     `);
   }
 
@@ -182,7 +261,8 @@ export class Store {
   }
 
   getStats(rangeHours = 24): TrafficStatsSummary {
-    const cutoffDate = new Date(Date.now() - rangeHours * 3600 * 1000);
+    // Include the current partial hour in the requested number of buckets.
+    const cutoffDate = new Date(Date.now() - (rangeHours - 1) * 3600 * 1000);
     const cutoffBucket = formatHourBucket(cutoffDate);
 
     const totals = this.db
@@ -367,11 +447,222 @@ export class Store {
     this.db.exec("DELETE FROM guard_events");
   }
 
+  recoverInterruptedCleanupRuns(): number {
+    const nowIso = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE cleanup_runs SET status = 'interrupted', finished_at = ? WHERE status = 'running'`
+      )
+      .run(nowIso);
+    return Number(res.changes || 0);
+  }
+
+  createCleanupRun(run: {
+    runId: string;
+    planId?: string | null;
+    scanId?: string | null;
+    source: "cleaner" | "legacy_cache" | "empty_trash";
+    startedAt: string;
+    totalTargets: number;
+    diskBeforeAvailable?: number | null;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO cleanup_runs (
+          run_id, plan_id, scan_id, source, started_at, status, total_targets, disk_before_available
+        ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)`
+      )
+      .run(
+        run.runId,
+        run.planId ?? null,
+        run.scanId ?? null,
+        run.source,
+        run.startedAt,
+        run.totalTargets,
+        run.diskBeforeAvailable ?? null
+      );
+  }
+
+  recordCleanupItem(item: {
+    runId: string;
+    itemId: string;
+    scope: string;
+    itemName: string;
+    targetPath: string;
+    action: string;
+    estimatedBytes: number;
+    status: "succeeded" | "failed" | "skipped" | "canceled";
+    errorCode?: string;
+    errorMessage?: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO cleanup_items (
+          run_id, item_id, scope, item_name, target_path, action, estimated_bytes, status, error_code, error_message
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        item.runId,
+        item.itemId,
+        item.scope,
+        item.itemName,
+        item.targetPath,
+        item.action,
+        Math.max(0, Math.round(item.estimatedBytes || 0)),
+        item.status,
+        item.errorCode ?? "",
+        item.errorMessage ?? ""
+      );
+  }
+
+  finishCleanupRun(
+    runId: string,
+    patch: {
+      finishedAt: string;
+      status: "completed" | "partial" | "failed" | "canceled" | "interrupted";
+      succeededCount: number;
+      failedCount: number;
+      skippedCount: number;
+      canceledCount: number;
+      purgedEstimatedBytes: number;
+      trashedEstimatedBytes: number;
+      diskAfterAvailable?: number | null;
+      observedVolumeDelta?: number | null;
+    }
+  ): void {
+    this.db
+      .prepare(
+        `UPDATE cleanup_runs SET
+          finished_at = ?,
+          status = ?,
+          succeeded_count = ?,
+          failed_count = ?,
+          skipped_count = ?,
+          canceled_count = ?,
+          purged_estimated_bytes = ?,
+          trashed_estimated_bytes = ?,
+          disk_after_available = ?,
+          observed_volume_delta = ?
+        WHERE run_id = ?`
+      )
+      .run(
+        patch.finishedAt,
+        patch.status,
+        patch.succeededCount,
+        patch.failedCount,
+        patch.skippedCount,
+        patch.canceledCount,
+        Math.max(0, Math.round(patch.purgedEstimatedBytes || 0)),
+        Math.max(0, Math.round(patch.trashedEstimatedBytes || 0)),
+        patch.diskAfterAvailable ?? null,
+        patch.observedVolumeDelta ?? null,
+        runId
+      );
+  }
+
+  getCleanupHistory(limit = 50): CleanupHistorySummary {
+    const safeLimit = Math.min(500, Math.max(1, Math.round(limit)));
+    const runs = this.db
+      .prepare(
+        `SELECT
+          run_id AS runId,
+          plan_id AS planId,
+          scan_id AS scanId,
+          source,
+          started_at AS startedAt,
+          finished_at AS finishedAt,
+          status,
+          total_targets AS totalTargets,
+          succeeded_count AS succeededCount,
+          failed_count AS failedCount,
+          skipped_count AS skippedCount,
+          canceled_count AS canceledCount,
+          purged_estimated_bytes AS purgedEstimatedBytes,
+          trashed_estimated_bytes AS trashedEstimatedBytes,
+          disk_before_available AS diskBeforeAvailable,
+          disk_after_available AS diskAfterAvailable,
+          observed_volume_delta AS observedVolumeDelta
+        FROM cleanup_runs
+        ORDER BY started_at DESC
+        LIMIT ?`
+      )
+      .all(safeLimit) as Array<Omit<CleanupRunRecord, "items">>;
+
+    const itemStmt = this.db.prepare(
+      `SELECT
+        id,
+        run_id AS runId,
+        item_id AS itemId,
+        scope,
+        item_name AS itemName,
+        target_path AS targetPath,
+        action,
+        estimated_bytes AS estimatedBytes,
+        status,
+        error_code AS errorCode,
+        error_message AS errorMessage
+      FROM cleanup_items
+      WHERE run_id = ?
+      ORDER BY id ASC`
+    );
+
+    const withItems: CleanupRunRecord[] = runs.map((r) => ({
+      ...r,
+      items: itemStmt.all(r.runId) as unknown as CleanupItemRecord[],
+    }));
+
+    const totals = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS totalRuns,
+          COALESCE(SUM(purged_estimated_bytes), 0) AS totalPurged,
+          COALESCE(SUM(trashed_estimated_bytes), 0) AS totalTrashed
+        FROM cleanup_runs`
+      )
+      .get() as { totalRuns: number; totalPurged: number; totalTrashed: number };
+
+    return {
+      runs: withItems,
+      totalRuns: Number(totals?.totalRuns || 0),
+      totalPurgedEstimatedBytes: Number(totals?.totalPurged || 0),
+      totalTrashedEstimatedBytes: Number(totals?.totalTrashed || 0),
+    };
+  }
+
+  clearCleanupHistory(): void {
+    this.db.exec("DELETE FROM cleanup_items; DELETE FROM cleanup_runs;");
+  }
+
+  pruneCleanupHistory(days = 90, maxRuns = 500): void {
+    const cutoffIso = new Date(Date.now() - days * 86400 * 1000).toISOString();
+    this.db
+      .prepare(
+        `DELETE FROM cleanup_items WHERE run_id IN (SELECT run_id FROM cleanup_runs WHERE started_at < ?)`
+      )
+      .run(cutoffIso);
+    this.db.prepare(`DELETE FROM cleanup_runs WHERE started_at < ?`).run(cutoffIso);
+
+    const excess = this.db
+      .prepare(
+        `SELECT run_id AS runId FROM cleanup_runs ORDER BY started_at DESC LIMIT -1 OFFSET ?`
+      )
+      .all(maxRuns) as Array<{ runId: string }>;
+    if (excess.length > 0) {
+      const delItems = this.db.prepare(`DELETE FROM cleanup_items WHERE run_id = ?`);
+      const delRun = this.db.prepare(`DELETE FROM cleanup_runs WHERE run_id = ?`);
+      for (const row of excess) {
+        delItems.run(row.runId);
+        delRun.run(row.runId);
+      }
+    }
+  }
+
   pruneOldData(days = 90): void {
     const cutoffIso = new Date(Date.now() - days * 86400 * 1000).toISOString();
     const cutoffBucket = formatHourBucket(new Date(Date.now() - days * 86400 * 1000));
     this.db.prepare("DELETE FROM traffic_hourly WHERE hour_bucket < ?").run(cutoffBucket);
     this.db.prepare("DELETE FROM guard_events WHERE ts < ?").run(cutoffIso);
+    this.pruneCleanupHistory(days, 500);
   }
 
   close(): void {

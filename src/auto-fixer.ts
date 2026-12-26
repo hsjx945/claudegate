@@ -489,7 +489,7 @@ export async function runAutoFix(
         await enableGateSystemProxy(config.proxyPort, config.upstreamPort);
         steps.push({
           id: "fix_system_proxy",
-          title: "接入 macOS 系统代理到 ClaudeGate",
+          title: "接入 macOS 系统代理到 DevDock",
           status: "fixed",
           detail: `已将 ${sys.activeService || "macOS"} 系统代理指向 127.0.0.1:${config.proxyPort}。`,
         });
@@ -498,13 +498,13 @@ export async function runAutoFix(
           id: "fix_system_proxy",
           title: "检查 macOS 系统代理",
           status: "skipped",
-          detail: `系统代理已指向 ClaudeGate (127.0.0.1:${config.proxyPort})。`,
+          detail: `系统代理已指向 DevDock (127.0.0.1:${config.proxyPort})。`,
         });
       }
     } catch (err) {
       steps.push({
         id: "fix_system_proxy",
-        title: "接入 macOS 系统代理到 ClaudeGate",
+        title: "接入 macOS 系统代理到 DevDock",
         status: "failed",
         detail: `设置系统代理失败: ${(err as Error).message}`,
       });

@@ -1,6 +1,6 @@
 <div align="center">
 
-# ClaudeGate
+# DevDock
 
 **Native macOS & Windows Anti-Ban Proxy Gate, 7-Probe Network Detector & Clash Verge Rev (Mihomo) Auto-Fixer for Claude & Anthropic**
 
@@ -8,14 +8,14 @@
 
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B%20(arm64%20%7C%20x64)-000000?logo=apple&logoColor=white)](https://github.com/hsjx945/claudegate/releases/latest)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?logo=windows&logoColor=white)](https://github.com/hsjx945/claudegate/releases/latest)
-[![Node.js 22+](https://img.shields.io/badge/Node.js-22.5%2B-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Node.js 22.13+](https://img.shields.io/badge/Node.js-22.13%2B-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![Clash Verge Rev](https://img.shields.io/badge/Clash%20Verge%20Rev-Mihomo-2563EB)](https://github.com/clash-verge-rev/clash-verge-rev)
 [![Zero TLS MITM](https://img.shields.io/badge/TLS-Zero%20MITM%20Passthrough-10B981)](./README.md#architecture)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 </div>
 
-**ClaudeGate** (`claudegate`) is a native **macOS menu bar** and **Windows system tray** application backed by a zero-decryption **fail-closed proxy gate** built for **Clash Verge Rev (Mihomo)** users who rely on **Claude Web (`claude.ai`)**, **Claude Code CLI**, and the **Anthropic API (`api.anthropic.com`)**. It stops direct-IP leaks and restricted-region egress with **0 bytes leaked**, alerts with native desktop banners and audible sound whenever traffic bypasses the proxy, scores IP purity and DNS/IPv6/WebRTC leaks with a 7-probe detector, and fixes misconfigured Clash rules and nodes in one click.
+**DevDock** (`claudegate`) is a native **macOS menu bar** and **Windows system tray** application backed by a zero-decryption **fail-closed proxy gate** built for **Clash Verge Rev (Mihomo)** users who rely on **Claude Web (`claude.ai`)**, **Claude Code CLI**, and the **Anthropic API (`api.anthropic.com`)**. It stops direct-IP leaks and restricted-region egress with **0 bytes leaked**, alerts with native desktop banners and audible sound whenever traffic bypasses the proxy, scores IP purity and DNS/IPv6/WebRTC leaks with a 7-probe detector, and fixes misconfigured Clash rules and nodes in one click.
 
 > **Pre-built Desktop Releases (No Node.js Required):** Download `.dmg` / `.zip` for **macOS (Apple Silicon & Intel)** and **Windows x64** on the [**GitHub Releases page**](https://github.com/hsjx945/claudegate/releases/latest).
 
@@ -33,9 +33,9 @@ Most unexpected Claude account bans or verification loops come from silent routi
 
 ---
 
-## Plain Clash Verge Rev vs. ClaudeGate + Clash Verge Rev
+## Plain Clash Verge Rev vs. DevDock + Clash Verge Rev
 
-| Capability | Plain Clash Verge Rev | ClaudeGate + Clash Verge Rev |
+| Capability | Plain Clash Verge Rev | DevDock + Clash Verge Rev |
 | :--- | :---: | :---: |
 | **Pre-flight 0-byte fail-closed block** | ❌ Connects direct on rule miss | ✅ Blocks HTTP / HTTPS `CONNECT` / SOCKS5 at 0 bytes |
 | **TLS Fingerprint Preservation** | ✅ | ✅ **Zero TLS MITM** (pure TCP / SNI tunnel) |
@@ -50,11 +50,11 @@ Most unexpected Claude account bans or verification loops come from silent routi
 
 ## Architecture
 
-ClaudeGate sits strictly on `127.0.0.1` between local macOS apps / CLI tools and Clash Verge Rev, inspecting only the target `host:port` (from HTTP request lines, HTTPS `CONNECT`, or SOCKS5 headers) plus live Mihomo state via Unix Socket (`/var/run/clash-verge-service/users/<uid>/verge-mihomo.sock`). **No TLS certificates are installed and no encrypted payloads are ever decrypted.**
+DevDock sits strictly on `127.0.0.1` between local macOS apps / CLI tools and Clash Verge Rev, inspecting only the target `host:port` (from HTTP request lines, HTTPS `CONNECT`, or SOCKS5 headers) plus live Mihomo state via Unix Socket (`/var/run/clash-verge-service/users/<uid>/verge-mihomo.sock`). **No TLS certificates are installed and no encrypted payloads are ever decrypted.**
 
 ```mermaid
 flowchart LR
-    A["Claude Web / Claude Code CLI / macOS System Proxy"] -->|"HTTP / HTTPS CONNECT / SOCKS5 (127.0.0.1:17890)"| B["ClaudeGate Fail-Closed Gate"]
+    A["Claude Web / Claude Code CLI / macOS System Proxy"] -->|"HTTP / HTTPS CONNECT / SOCKS5 (127.0.0.1:17890)"| B["DevDock Fail-Closed Gate"]
     B -->|"Pre-flight GuardEngine Check"| C{"Safe Mode, Explicit Proxy Rule & Clean Exit IP?"}
     C -->|"Unsafe (0 bytes sent)"| D["Block Connection + macOS Alert + SQLite Event"]
     C -->|"Safe"| E["Pure TCP Tunnel (Zero TLS MITM) -> Upstream Clash (127.0.0.1:7897)"]
@@ -108,16 +108,16 @@ Safely repairs issues detected by Watchdog or the Network Detector:
 
 ### Prerequisites
 - **macOS 13+** (`arm64` or `x86_64`)
-- **Node.js 22.5+** (required for built-in `node:sqlite` and `--experimental` free ESM execution)
+- **Node.js 22.13+ on the 22.x line, or 23.4+** (built-in [`node:sqlite`](https://nodejs.org/api/sqlite.html) without a command-line flag)
 - **Xcode Command Line Tools** (`swiftc`, `iconutil` — only needed when building the native `.app` bundle)
 - **Clash Verge Rev** (or any Mihomo/Clash core exposing REST API / Unix socket) running on `127.0.0.1:7897`
 
 ### Option 1: Pre-built Desktop Releases (macOS & Windows)
 
 Download the latest self-contained bundle from [**Releases**](https://github.com/hsjx945/claudegate/releases/latest) (portable Node.js runtime included):
-- **macOS (Apple Silicon)**: `ClaudeGate-<version>-macos-arm64.dmg` — drag `ClaudeGate.app` into `/Applications` (if Gatekeeper prompts on first launch: `xattr -cr /Applications/ClaudeGate.app`).
-- **macOS (Intel)**: `ClaudeGate-<version>-macos-x64.dmg`
-- **Windows 10/11 (x64)**: `ClaudeGate-<version>-windows-x64.zip` — extract and double-click `ClaudeGate.exe` (runs in the Windows system tray).
+- **macOS (Apple Silicon)**: `DevDock-<version>-macos-arm64.dmg` — drag `DevDock.app` into `/Applications` (if Gatekeeper prompts on first launch: `xattr -cr /Applications/DevDock.app`).
+- **macOS (Intel)**: `DevDock-<version>-macos-x64.dmg`
+- **Windows 10/11 (x64)**: `DevDock-<version>-windows-x64.zip` — extract and double-click `DevDock.exe` (runs in the Windows system tray).
 
 ### Option 2: Build Native App from Source
 
@@ -128,9 +128,9 @@ git clone https://github.com/hsjx945/claudegate.git
 cd claudegate
 npm install
 
-# Build and install /Applications/ClaudeGate.app
+# Build and install /Applications/DevDock.app
 bash scripts/build-app.sh --install
-open /Applications/ClaudeGate.app
+open /Applications/DevDock.app
 ```
 
 **Windows System Tray App (`C# WinForms + .NET Framework`):**
@@ -151,13 +151,13 @@ npm run build
 # 1. Read-only pre-flight check of Clash Verge & current exit IP
 npm run check
 
-# 2. Start the ClaudeGate proxy gate (17890) & web dashboard (17891)
+# 2. Start the DevDock proxy gate (17890) & web dashboard (17891)
 npm start
 ```
 
 Open **`http://127.0.0.1:17891`** in your browser.
 
-### Using ClaudeGate with Claude Code CLI or Terminal Tools
+### Using DevDock with Claude Code CLI or Terminal Tools
 
 ```bash
 export HTTP_PROXY=http://127.0.0.1:17890
@@ -177,20 +177,20 @@ node dist/src/index.js proxy-off  # Restore previous system proxy settings (e.g.
 
 ## Frequently Asked Questions (FAQ)
 
-**Does ClaudeGate decrypt HTTPS traffic or install root CA certificates?**
-No. ClaudeGate uses pure TCP passthrough (`net.Socket` piping) for HTTPS `CONNECT` and SOCKS5 tunnels. It never performs TLS MITM, preserves your browser/CLI TLS fingerprint completely, and only evaluates the hostname/port before forwarding any bytes.
+**Does DevDock decrypt HTTPS traffic or install root CA certificates?**
+No. DevDock uses pure TCP passthrough (`net.Socket` piping) for HTTPS `CONNECT` and SOCKS5 tunnels. It never performs TLS MITM, preserves your browser/CLI TLS fingerprint completely, and only evaluates the hostname/port before forwarding any bytes.
 
 **What happens if I switch Clash Verge Rev to Direct mode while using Claude?**
-For any of the 29 guarded Claude/Anthropic domains, ClaudeGate immediately refuses new proxy connections at **0 bytes sent** (`HTTP 503 X-ClaudeGate-Blocked`), kills active TUN direct leaks via Mihomo's API if enabled, logs the event, and sends a macOS notification. Non-Claude traffic continues normally.
+For any of the 29 guarded Claude/Anthropic domains, DevDock immediately refuses new proxy connections at **0 bytes sent** (`HTTP 503 X-ClaudeGate-Blocked`), kills active TUN direct leaks via Mihomo's API if enabled, logs the event, and sends a macOS notification. Non-Claude traffic continues normally.
 
 **Does One-Click Auto-Fix break my Clash Verge subscription or other proxy groups?**
-No. ClaudeGate appends a safe rule-injection wrapper to Clash Verge's global `Script.js` (which survives subscription updates) and reloads an inline YAML payload while restoring your previous selections on unrelated policy groups (such as streaming or gaming groups).
+No. DevDock appends a safe rule-injection wrapper to Clash Verge's global `Script.js` (which survives subscription updates) and reloads an inline YAML payload while restoring your previous selections on unrelated policy groups (such as streaming or gaming groups).
 
 **Is any telemetry or IP history sent to external servers?**
-No telemetry is collected by ClaudeGate. All traffic metrics, guard events, and configuration live locally in `~/.claudeban/`. Network checks query public diagnostic endpoints (`ip-api.com`, `edns.ip-api.com`, `cloudflare.com`, `claude.ai`, `api.anthropic.com`, `platform.claude.com`) directly on demand.
+No telemetry is collected by DevDock. All traffic metrics, guard events, and configuration live locally in `~/.claudeban/`. Network checks query public diagnostic endpoints (`ip-api.com`, `edns.ip-api.com`, `cloudflare.com`, `claude.ai`, `api.anthropic.com`, `platform.claude.com`) directly on demand.
 
-**How does ClaudeGate work with Claude Code CLI?**
-Set `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` to `http://127.0.0.1:17890` / `socks5://127.0.0.1:17890` in your shell profile, or toggle macOS system proxy takeover from the ClaudeGate menu bar.
+**How does DevDock work with Claude Code CLI?**
+Set `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` to `http://127.0.0.1:17890` / `socks5://127.0.0.1:17890` in your shell profile, or toggle macOS system proxy takeover from the DevDock menu bar.
 
 ---
 

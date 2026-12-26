@@ -10,12 +10,20 @@ on:
         description: "Release tag (e.g. v0.1.0)"
         required: false
         default: ""
+      windows_only:
+        description: "Build and test a Windows portable ZIP without publishing a release"
+        type: boolean
+        default: false
+
+env:
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos-arm64:
+    if: ${{ !inputs.windows_only }}
     name: Build macOS (Apple Silicon arm64)
     runs-on: macos-15
     steps:
@@ -29,7 +37,8 @@ jobs:
       - name: Resolve version
         id: ver
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="$RELEASE_TAG"
+          [[ "$TAG" =~ ^[[:alnum:]][[:alnum:].+_-]*$ ]] || exit 1
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
@@ -37,25 +46,26 @@ jobs:
         run: |
           npm ci
           npm test
+          bash scripts/test-macos.sh
 
-      - name: Build self-contained ClaudeGate.app (arm64)
+      - name: Build self-contained DevDock.app (arm64)
         run: |
           NODE_BIN="$(which node)"
           chmod +x scripts/build-app.sh
           bash scripts/build-app.sh --arch arm64 --bundle-node "${NODE_BIN}"
-          build/ClaudeGate.app/Contents/Resources/runtime/node -e "import('node:sqlite').then(() => console.log('ARM64_SQLITE_OK'))"
-          codesign --verify --deep --strict build/ClaudeGate.app
+          build/DevDock.app/Contents/Resources/runtime/node -e "import('node:sqlite').then(() => console.log('ARM64_SQLITE_OK'))"
+          codesign --verify --deep --strict build/DevDock.app
 
       - name: Package .dmg and .zip
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
           mkdir -p release-assets
           STAGE="$(mktemp -d)"
-          cp -R build/ClaudeGate.app "${STAGE}/"
+          cp -R build/DevDock.app "${STAGE}/"
           ln -s /Applications "${STAGE}/Applications"
-          hdiutil create -volname "ClaudeGate" -srcfolder "${STAGE}" -ov -format UDZO "release-assets/ClaudeGate-${VERSION}-macos-arm64.dmg"
+          hdiutil create -volname "DevDock" -srcfolder "${STAGE}" -ov -format UDZO "release-assets/DevDock-${VERSION}-macos-arm64.dmg"
           rm -rf "${STAGE}"
-          ditto -c -k --sequesterRsrc --keepParent build/ClaudeGate.app "release-assets/ClaudeGate-${VERSION}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/DevDock.app "release-assets/DevDock-${VERSION}-macos-arm64.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -63,6 +73,7 @@ jobs:
           path: release-assets/*
 
   build-macos-x64:
+    if: ${{ !inputs.windows_only }}
     name: Build macOS (Intel x64)
     runs-on: macos-15
     steps:
@@ -76,7 +87,8 @@ jobs:
       - name: Resolve version
         id: ver
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="$RELEASE_TAG"
+          [[ "$TAG" =~ ^[[:alnum:]][[:alnum:].+_-]*$ ]] || exit 1
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
@@ -90,24 +102,24 @@ jobs:
           tar -xzf node-x64.tar.gz
           echo "X64_NODE=$PWD/node-${NODE_VER}-darwin-x64/bin/node" >> "$GITHUB_ENV"
 
-      - name: Build self-contained ClaudeGate.app (x86_64)
+      - name: Build self-contained DevDock.app (x86_64)
         run: |
           chmod +x scripts/build-app.sh
           bash scripts/build-app.sh --arch x86_64 --bundle-node "${X64_NODE}"
-          file build/ClaudeGate.app/Contents/MacOS/ClaudeGate
-          file build/ClaudeGate.app/Contents/Resources/runtime/node
-          codesign --verify --deep --strict build/ClaudeGate.app
+          file build/DevDock.app/Contents/MacOS/DevDock
+          file build/DevDock.app/Contents/Resources/runtime/node
+          codesign --verify --deep --strict build/DevDock.app
 
       - name: Package .dmg and .zip
         run: |
           VERSION="${{ steps.ver.outputs.version }}"
           mkdir -p release-assets
           STAGE="$(mktemp -d)"
-          cp -R build/ClaudeGate.app "${STAGE}/"
+          cp -R build/DevDock.app "${STAGE}/"
           ln -s /Applications "${STAGE}/Applications"
-          hdiutil create -volname "ClaudeGate" -srcfolder "${STAGE}" -ov -format UDZO "release-assets/ClaudeGate-${VERSION}-macos-x64.dmg"
+          hdiutil create -volname "DevDock" -srcfolder "${STAGE}" -ov -format UDZO "release-assets/DevDock-${VERSION}-macos-x64.dmg"
           rm -rf "${STAGE}"
-          ditto -c -k --sequesterRsrc --keepParent build/ClaudeGate.app "release-assets/ClaudeGate-${VERSION}-macos-x64.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/DevDock.app "release-assets/DevDock-${VERSION}-macos-x64.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -129,14 +141,16 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $tag = "${{ github.event.inputs.tag }}"
-          if ([string]::IsNullOrEmpty($tag)) { $tag = "${{ github.ref_name }}" }
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$') { throw "Invalid release tag" }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "version=$($tag.TrimStart('v'))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Install & test
+        shell: pwsh
         run: |
           npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test
 
       - name: Build portable Windows Tray bundle
@@ -144,12 +158,19 @@ jobs:
         run: |
           powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1 -Version "${{ steps.ver.outputs.version }}"
 
+      - name: Check extracted tray, bundled engine and shutdown
+        shell: pwsh
+        run: ./scripts/test-windows.ps1 -ZipPath "build/DevDock-${{ steps.ver.outputs.version }}-windows-x64.zip"
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64-assets
-          path: build/ClaudeGate-*-windows-x64.zip
+          path: build/DevDock-*-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
 
   publish-release:
+    if: ${{ !inputs.windows_only && success() }}
     name: Publish GitHub Release
     needs: [build-macos-arm64, build-macos-x64, build-windows-x64]
     runs-on: ubuntu-latest
@@ -168,23 +189,24 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="$RELEASE_TAG"
+          [[ "$TAG" =~ ^[[:alnum:]][[:alnum:].+_-]*$ ]] || exit 1
           VERSION="${TAG#v}"
           cd release-bundle
-          sha256sum ClaudeGate-* > SHA256SUMS.txt
+          sha256sum DevDock-* > SHA256SUMS.txt
           ls -lh
 
           cat > /tmp/release-notes.md <<EOF
-          ## ClaudeGate ${TAG} (macOS & Windows)
+          ## DevDock ${TAG} (macOS & Windows)
 
           Self-contained desktop builds with bundled Node.js 22 runtime (no separate Node.js installation required).
 
           ### Downloads
           | Platform | Package | Notes |
           | :--- | :--- | :--- |
-          | **macOS (Apple Silicon M1/M2/M3/M4)** | \`ClaudeGate-${VERSION}-macos-arm64.dmg\` / \`.zip\` | Native Swift Menu Bar App + bundled Node runtime |
-          | **macOS (Intel x64)** | \`ClaudeGate-${VERSION}-macos-x64.dmg\` / \`.zip\` | Native Swift Menu Bar App + bundled Node runtime |
-          | **Windows 10 / 11 (x64)** | \`ClaudeGate-${VERSION}-windows-x64.zip\` | Native System Tray App (\`ClaudeGate.exe\`) + bundled Node runtime |
+          | **macOS (Apple Silicon M1/M2/M3/M4)** | \`DevDock-${VERSION}-macos-arm64.dmg\` / \`.zip\` | Native Swift Menu Bar App + bundled Node runtime |
+          | **macOS (Intel x64)** | \`DevDock-${VERSION}-macos-x64.dmg\` / \`.zip\` | Native Swift Menu Bar App + bundled Node runtime |
+          | **Windows 10 / 11 (x64)** | \`DevDock-${VERSION}-windows-x64.zip\` | Native System Tray App (\`DevDock.exe\`) + bundled Node runtime |
 
           ### Highlights
           - **0-Byte Fail-Closed Proxy Gate** (\`127.0.0.1:17890\`, HTTP / HTTPS \`CONNECT\` / SOCKS5, Zero TLS MITM)
@@ -193,12 +215,12 @@ jobs:
           - **One-Click Clash Verge Rev Auto-Fixer** (\`rule\` mode, \`GLOBAL\`, node switch, 29 explicit rules in \`Script.js\`, \`ipv6: false\`)
           - **Cross-Platform System Proxy & Launch at Login**: \`networksetup\` / \`LaunchAgents\` on macOS; WinINet Registry + \`HKCU\\...\\Run\` on Windows
 
-          > **macOS Gatekeeper Note**: Unsigned ad-hoc builds may prompt on first launch; run \`xattr -cr /Applications/ClaudeGate.app\` if macOS reports the app cannot be opened from an unidentified developer.
+          > **macOS Gatekeeper Note**: Unsigned ad-hoc builds may prompt on first launch; run \`xattr -cr /Applications/DevDock.app\` if macOS reports the app cannot be opened from an unidentified developer.
           EOF
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" * --clobber
-            gh release edit "${TAG}" --title "ClaudeGate ${TAG} (macOS & Windows)" --notes-file /tmp/release-notes.md
+            gh release edit "${TAG}" --title "DevDock ${TAG} (macOS & Windows)" --notes-file /tmp/release-notes.md
           else
-            gh release create "${TAG}" * --title "ClaudeGate ${TAG} (macOS & Windows)" --notes-file /tmp/release-notes.md
+            gh release create "${TAG}" * --title "DevDock ${TAG} (macOS & Windows)" --notes-file /tmp/release-notes.md
           fi

@@ -206,6 +206,11 @@ test("E2E: Gate proxy, Watchdog TUN kill, Exit IP block, and Dashboard API", asy
     if (url.startsWith("/connections/") && req.method === "DELETE") {
       const id = decodeURIComponent(url.slice("/connections/".length));
       killedIds.push(id);
+      if (id === "retry" && killedIds.filter(value => value === id).length === 1) {
+        res.writeHead(503);
+        res.end("busy");
+        return;
+      }
       mockConnections = mockConnections.filter((c) => c.id !== id);
       res.statusCode = 204;
       res.end();
@@ -219,6 +224,7 @@ test("E2E: Gate proxy, Watchdog TUN kill, Exit IP block, and Dashboard API", asy
   const mihomoPort = (mockMihomoServer.address() as net.AddressInfo).port;
 
   // 2. Mock upstream proxy server (supports HTTP, CONNECT, SOCKS5 echo) & tracks connection count
+  let sendEarlyBody: (() => void) | undefined;
   let upstreamConnectCount = 0;
   const mockUpstreamServer = net.createServer((sock) => {
     upstreamConnectCount++;
@@ -253,6 +259,12 @@ test("E2E: Gate proxy, Watchdog TUN kill, Exit IP block, and Dashboard API", asy
         const header = buf.subarray(0, idx).toString("utf8");
         if (header.startsWith("CONNECT ")) {
           mode = "tunnel";
+          if (sendEarlyBody) {
+            sendEarlyBody();
+            sendEarlyBody = undefined;
+            setTimeout(() => sock.write("HTTP/1.1 200 OK\r\n\r\n"), 75);
+            return;
+          }
           sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         } else {
           sock.end("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nUP_OK\r\n");
@@ -318,6 +330,59 @@ test("E2E: Gate proxy, Watchdog TUN kill, Exit IP block, and Dashboard API", asy
     assert.equal(socksRes.replyCode, 0x00);
     assert.equal(socksRes.echo, "ECHO:SOCKS_PING");
     assert.equal(upstreamConnectCount, 3);
+    assert.match((await httpConnectRequest(gatePort, "example.org", 0)).statusLine, /400/);
+    assert.equal((await socks5ConnectRequest(gatePort, "example.org", 0)).replyCode, 1);
+    assert.equal(upstreamConnectCount, 3);
+
+    await new Promise<void>((resolve, reject) => {
+      const client = net.connect(gatePort, "127.0.0.1");
+      client.setTimeout(2000, () => client.destroy(new Error("early tunnel data lost")));
+      client.on("error", reject);
+      sendEarlyBody = () => client.write("early-body");
+      client.write("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n");
+      let received = "";
+      client.on("data", chunk => {
+        received += chunk;
+        if (received.includes("ECHO:early-body")) { client.destroy(); resolve(); }
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      const client = net.connect(gatePort, "127.0.0.1");
+      client.on("error", reject);
+      client.write(Buffer.from([5, 1, 2]));
+      client.once("data", data => {
+        client.destroy();
+        assert.deepEqual([...data], [5, 255]);
+        resolve();
+      });
+    });
+
+    // The emergency lock must also close an established tunnel.
+    const tunnel = net.connect(gatePort, "127.0.0.1");
+    const closed = new Promise<void>(resolve => tunnel.once("close", () => resolve()));
+    tunnel.setTimeout(2500, () => tunnel.destroy(new Error("managed socket still open")));
+    const ready = new Promise<void>((resolve, reject) => {
+      tunnel.on("error", reject);
+      tunnel.once("data", data => data.toString().includes("200") ? resolve() : reject(new Error("no tunnel")));
+    });
+    tunnel.write("CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai\r\n\r\n");
+    await ready;
+    const setLock = async (locked: boolean) => {
+      const response = await fetch(`http://127.0.0.1:${dashPort}/api/actions/claude-lock`, {
+        method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({locked}),
+      });
+      assert.deepEqual(await response.json(), {locked});
+    };
+    await setLock(true);
+    await closed;
+    assert.equal(tunnel.errored, null);
+    const beforeLock = upstreamConnectCount;
+    assert.match((await httpConnectRequest(gatePort, "claude.ai", 443)).headersRaw, /MANUAL_LOCK/);
+    assert.equal(upstreamConnectCount, beforeLock);
+    assert.match((await httpConnectRequest(gatePort, "example.org", 443)).statusLine, /200/);
+    await setLock(false);
+    await watchdog.syncOnce(true);
+    await watchdog.probeIpNow();
 
     // Case B: Switch Clash to DIRECT mode -> claude.ai MUST be blocked with 0 upstream connections!
     mockMode = "direct";
@@ -384,6 +449,13 @@ test("E2E: Gate proxy, Watchdog TUN kill, Exit IP block, and Dashboard API", asy
     ];
     await watchdog.syncOnce();
     assert.ok(killedIds.includes("leak-conn-1"));
+
+    mockConnections = [{ id: "retry", upload: 0, download: 0, start: "", chains:["DIRECT"],
+      rule: "Match", rulePayload: "", metadata: {host:"claude.ai", process:"fixture"} }];
+    await watchdog.syncOnce();
+    await watchdog.syncOnce();
+    assert.equal(killedIds.filter(id => id === "retry").length, 2);
+    assert.equal(mockConnections.length, 0);
 
     // Verify Dashboard APIs & SQLite persistence
     const statusJson = (await (await fetch(`http://127.0.0.1:${dashPort}/api/status`)).json()) as {

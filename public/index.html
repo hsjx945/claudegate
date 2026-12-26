@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ClaudeGate · Claude 防封号门禁与网络体检</title>
+  <title>DevDock · 开发者工作台</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -11,31 +11,37 @@
   <div class="topbar-sticky">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-badge">🛡️</div>
-        <span class="brand-name">ClaudeGate</span>
+        <div class="brand-badge" aria-hidden="true"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M12 2 3.8 5.4v6.1C3.8 16 7 20 12 22c5-2 8.2-6 8.2-10.5V5.4Z"/><path d="m8 12 2.7 2.7L16 9.4"/></svg></div>
+        <span class="brand-name">DevDock</span>
       </div>
 
       <nav class="nav-pills" id="main-nav">
-        <button class="nav-pill active" data-tab="overview">概览</button>
-        <button class="nav-pill" data-tab="detector">网络体检</button>
-        <button class="nav-pill" data-tab="rules">规则审计</button>
-        <button class="nav-pill" data-tab="traffic">流量统计</button>
-        <button class="nav-pill" data-tab="settings">日志与设置</button>
+        <button class="nav-pill active" data-tab="overview" aria-current="page">网络安全</button>
+        <button class="nav-pill" data-tab="system">系统与启动</button>
+        <button class="nav-pill" data-tab="cleaner">空间清理</button>
+        <button class="nav-pill" data-tab="settings">设置</button>
       </nav>
-
-      <div class="topbar-tools">
-        <button id="btn-mask-ip" class="icon-btn" title="显示或脱敏 IP">👁️</button>
-        <button id="btn-theme-toggle" class="icon-btn" title="切换浅色 / 深色主题">☀️</button>
-      </div>
     </header>
+    <nav id="settings-nav" aria-label="设置分区" hidden>
+      <button data-section="general" aria-pressed="true">通用</button>
+      <button data-section="network">网络与门禁</button>
+      <button data-section="codex" hidden>Codex 账号</button>
+    </nav>
   </div>
 
   <div class="shell">
     <!-- TAB 1: OVERVIEW -->
     <main id="tab-overview" class="tab-panel active">
+      <nav id="network-nav" role="tablist" aria-label="网络安全分区">
+        <button id="network-summary" role="tab" aria-controls="tab-summary" aria-selected="true" tabindex="0" data-network="summary">网络概览</button>
+        <button id="network-detector" role="tab" aria-controls="tab-detector" aria-selected="false" tabindex="-1" data-network="detector">网络体检</button>
+        <button id="network-rules" role="tab" aria-controls="tab-rules" aria-selected="false" tabindex="-1" data-network="rules">规则审计</button>
+        <button id="network-traffic" role="tab" aria-controls="tab-traffic" aria-selected="false" tabindex="-1" data-network="traffic">流量统计</button>
+      </nav>
+      <section role="tabpanel" id="tab-summary" aria-labelledby="network-summary">
       <section class="hero-row">
         <div>
-          <h1 class="hero-title">ClaudeGate 门禁哨兵 👋</h1>
+          <h1 class="hero-title">网络状态</h1>
           <div class="hero-chips">
             <span class="meta-chip" id="chip-clash-mode">Clash: 检测中</span>
             <span class="meta-chip" id="chip-tun-status">TUN: 检测中</span>
@@ -43,44 +49,43 @@
           </div>
         </div>
         <div class="hero-actions">
-          <button id="btn-goto-detector" class="btn btn-primary">🩺 开始深度网络体检</button>
+          <button id="btn-goto-detector" class="btn btn-primary">深度网络体检</button>
         </div>
       </section>
 
       <!-- 4 Core KPI Cards -->
       <section class="kpi-grid">
-        <div class="kpi-card">
+        <div class="kpi-card region-card">
           <div class="kpi-head">
-            <span class="kpi-title"><span class="kpi-ico green">🛡️</span> 门禁健康度</span>
-            <span class="status-pill safe" id="kpi-health-badge">检测中</span>
+            <span class="kpi-title">当前出口</span>
+            <span id="region-time" class="kpi-sub"></span>
           </div>
-          <div class="kpi-big" id="kpi-health-val">-</div>
-          <div class="kpi-sub" id="kpi-health-sub">正在同步 Clash Verge 状态...</div>
-          <div class="progress-track">
-            <div class="progress-fill green" id="kpi-health-bar" style="width: 100%"></div>
+          <div id="region-summary" role="status">
+            <svg width="29" height="32" viewBox="0 0 24 26" aria-hidden="true">
+              <path fill="currentColor" d="M12 1 22 5v7q0 8-10 13Q2 20 2 12V5Z"/>
+              <path id="region-mark" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            </svg>
+            <span id="region-country">探测中</span>
           </div>
-          <div class="kpi-foot">
-            <span id="kpi-health-foot">零解密透传门禁</span>
-          </div>
+          <div class="kpi-foot">默认地区<button data-settings="network" class="link-btn" id="overview-region">—</button></div>
         </div>
 
         <div class="kpi-card">
           <div class="kpi-head">
-            <span class="kpi-title"><span class="kpi-ico blue">🌍</span> 代理出口 & IP 属性</span>
+            <span class="kpi-title">出口 IP</span>
             <span class="status-pill neutral" id="kpi-purity-badge">待体检</span>
           </div>
           <div class="kpi-big mono" id="kpi-exit-ip">-</div>
           <div class="kpi-sub" id="kpi-exit-sub">主节点: -</div>
-          <div class="progress-track"><div class="progress-fill blue" style="width: 100%"></div></div>
           <div class="kpi-foot">
             <span id="kpi-exit-isp">-</span>
-            <button id="btn-ov-probe-ip" class="link-btn">重新探测</button>
+            <button id="btn-ov-probe-ip" class="link-btn">刷新 IP</button>
           </div>
         </div>
 
         <div class="kpi-card">
           <div class="kpi-head">
-            <span class="kpi-title"><span class="kpi-ico purple">⚡</span> Anthropic 端点可达性</span>
+            <span class="kpi-title">端点可达性</span>
             <span class="status-pill neutral" id="kpi-ep-badge">未检测</span>
           </div>
           <div class="endpoint-mini-list" id="ov-endpoints-list">
@@ -89,18 +94,17 @@
             <div class="ep-mini-row"><span>platform.claude.com</span><span class="muted">待检测</span></div>
           </div>
           <div class="kpi-foot">
-            <span>Web · API · OAuth</span>
+            <span id="endpoint-time">Web · API · OAuth</span>
           </div>
         </div>
 
         <div class="kpi-card">
           <div class="kpi-head">
-            <span class="kpi-title"><span class="kpi-ico cyan">📊</span> 24h 流量与拦截统计</span>
-            <span class="status-pill safe">SQLite</span>
+            <span class="kpi-title">Claude 流量</span>
+            <span class="status-pill neutral">24 小时</span>
           </div>
           <div class="kpi-big" id="kpi-claude-traffic">0 B</div>
           <div class="kpi-sub" id="kpi-total-traffic">全网总流量: 0 B</div>
-          <div class="progress-track"><div class="progress-fill cyan" style="width: 35%"></div></div>
           <div class="kpi-foot">
             <span id="kpi-gate-reqs">门禁已检 0 次</span>
           </div>
@@ -113,70 +117,65 @@
           <div class="panel-head-row">
             <div class="panel-title-wrap">
               <span class="dot-status green" id="ov-proxy-dot"></span>
-              <h3>当前代理链路与系统接入</h3>
+              <h3>代理链路</h3>
             </div>
-            <span class="tag-pill" id="ov-proxy-tag">127.0.0.1:17890</span>
           </div>
 
           <div class="kv-list">
             <div class="kv-item">
-              <span class="kv-k">门禁监听端口 (HTTP / HTTPS / SOCKS5)</span>
+              <span class="kv-k">门禁地址</span>
               <span class="kv-v mono" id="ov-gate-addr">127.0.0.1:17890</span>
             </div>
             <div class="kv-item">
-              <span class="kv-k">上游 Clash Verge 端口</span>
+              <span class="kv-k">上游 Clash</span>
               <span class="kv-v mono" id="ov-upstream-addr">127.0.0.1:7897</span>
             </div>
             <div class="kv-item">
-              <span class="kv-k">Claude 主策略链路</span>
+              <span class="kv-k">Claude 路由</span>
               <span class="kv-v" id="ov-primary-chain">-</span>
             </div>
           </div>
 
-          <div class="cli-inline">
-            <code id="cli-snippet">export HTTP_PROXY=http://127.0.0.1:17890 HTTPS_PROXY=http://127.0.0.1:17890 ALL_PROXY=socks5://127.0.0.1:17890</code>
-            <button id="btn-copy-cli" class="btn btn-sm btn-outline">复制 CLI</button>
+          <code id="cli-snippet" hidden></code>
+          <div class="proxy-actions">
+            <button id="btn-copy-cli" class="btn btn-outline">复制 CLI</button>
+            <button data-settings="network" class="btn btn-outline">代理设置</button>
           </div>
-
-          <button id="btn-toggle-proxy" class="btn btn-outline btn-block">🔌 将系统代理接入 ClaudeGate</button>
         </div>
 
         <div class="panel-card">
           <div class="panel-head-row">
             <div class="panel-title-wrap">
-              <span>🩺</span>
-              <h3>风险诊断与一键修复</h3>
+              <h3>网络诊断</h3>
             </div>
-            <span class="status-pill safe" id="ov-fix-status-pill">安全</span>
+            <span class="status-pill safe" id="ov-fix-status-pill">检测中</span>
           </div>
 
           <div id="ov-alerts-list" class="ov-alerts-list">
-            <div class="ov-alert-ok">✅ 当前 Clash 规则、出口地区与 Claude 关联域名均配置正常。</div>
+            <div class="muted">正在检测…</div>
           </div>
 
           <label class="checkbox-row">
             <input type="checkbox" id="chk-fix-include-proxy" />
-            <span>一键修复时同时将系统代理接入 ClaudeGate</span>
+            <span>同时接管系统代理</span>
           </label>
 
-          <button id="btn-auto-fix" class="btn btn-primary btn-block">⚡ 一键修复全部安全隐患</button>
+          <button id="btn-auto-fix" class="btn btn-primary btn-block">修复网络配置</button>
           <div id="fix-report-box" class="fix-report hidden"></div>
         </div>
       </section>
-    </main>
 
-    <!-- TAB 2: NETWORK DETECTOR -->
-    <main id="tab-detector" class="tab-panel">
+      </section>
+      <section role="tabpanel" id="tab-detector" aria-labelledby="network-detector" hidden>
       <section class="detector-hero panel-card">
         <div class="detector-hero-top">
           <div>
-            <div class="eyebrow">CLAUDE 环境检测与 IP 泄露检查</div>
-            <h2 id="det-hero-title">点击「开始深度检测」全面体检网络环境</h2>
-            <p class="muted" id="det-hero-sub">实时检测出口 IP 纯净度、机房/Proxy 属性、DNS 泄露、WebRTC UDP 泄露、IPv6 风险与 Anthropic 三端点可达性。</p>
+            <h2 id="det-hero-title">检测报告</h2>
+            <p class="muted" id="det-hero-sub"></p>
           </div>
           <div class="detector-hero-actions">
-            <button id="btn-run-detector" class="btn btn-primary">🔍 开始深度检测 →</button>
-            <button id="btn-det-autofix" class="btn btn-outline hidden">⚡ 一键修复检测到的问题</button>
+            <button id="btn-run-detector" class="btn btn-primary">开始检测</button>
+            <button id="btn-det-autofix" class="btn btn-outline hidden">修复问题</button>
           </div>
         </div>
 
@@ -220,7 +219,7 @@
       <section class="two-col-grid">
         <div class="panel-card">
           <div class="panel-head-row">
-            <h3>🌐 IP 属性与纯净度</h3>
+            <h3>IP 属性与纯净度</h3>
             <span class="status-pill neutral" id="det-purity-pill">待检测</span>
           </div>
           <div class="kv-list" id="det-purity-kv">
@@ -234,7 +233,7 @@
 
         <div class="panel-card">
           <div class="panel-head-row">
-            <h3>🧬 DNS 泄露检测</h3>
+            <h3>DNS 泄露检测</h3>
             <span class="status-pill neutral" id="det-dns-pill">待检测</span>
           </div>
           <div class="kv-list" id="det-dns-kv">
@@ -247,11 +246,11 @@
 
         <div class="panel-card">
           <div class="panel-head-row">
-            <h3>📡 WebRTC UDP 泄露检测</h3>
+            <h3>WebRTC UDP 泄露检测</h3>
             <span class="status-pill neutral" id="det-webrtc-pill">待检测</span>
           </div>
           <div class="kv-list" id="det-webrtc-kv">
-            <div class="kv-item"><span class="kv-k">UDP 探测状态</span><span class="kv-v">点击「开始深度检测」实时测试 STUN 通道</span></div>
+            <div class="kv-item"><span class="kv-k">UDP 探测状态</span><span class="kv-v">待检测</span></div>
             <div class="kv-item"><span class="kv-k">公网候选 IP</span><span class="kv-v">—</span></div>
             <div class="kv-item"><span class="kv-k">本地/mDNS 候选</span><span class="kv-v">—</span></div>
           </div>
@@ -259,7 +258,7 @@
 
         <div class="panel-card">
           <div class="panel-head-row">
-            <h3>🧭 环境一致性与边缘节点</h3>
+            <h3>环境一致性与边缘节点</h3>
             <span class="status-pill neutral" id="det-env-pill">待检测</span>
           </div>
           <div class="kv-list" id="det-env-kv">
@@ -274,8 +273,7 @@
       <section class="panel-card">
         <div class="panel-head-row">
           <div>
-            <h3>🚀 Anthropic 三大核心端点分别可达性</h3>
-            <p class="muted-sm">分别通过当前 Clash 代理链路探测 Web、API/CLI 与 Console/OAuth</p>
+            <h3>端点可达性</h3>
           </div>
         </div>
         <div class="three-col-grid" id="det-endpoints-grid">
@@ -288,25 +286,23 @@
       <section class="panel-card">
         <div class="panel-head-row">
           <div>
-            <h3>📋 风控审计明细与修复建议</h3>
-            <p class="muted-sm">针对本次体检发现的风险项给出处理建议</p>
+            <h3>检查结果</h3>
           </div>
         </div>
         <div id="det-findings-list" class="findings-list">
-          <div class="muted">尚未开始检测，请点击上方「开始深度检测」。</div>
+          <div class="muted">待检测</div>
         </div>
       </section>
-    </main>
+      </details>
 
-    <!-- TAB 3: RULES AUDIT -->
-    <main id="tab-rules" class="tab-panel">
+      </section>
+      <section role="tabpanel" id="tab-rules" aria-labelledby="network-rules" hidden>
       <section class="panel-card">
         <div class="panel-head-row">
           <div>
-            <h2>🔍 Claude 关联域名规则体检 & 实时测试器</h2>
-            <p class="muted-sm">输入任意域名测试门禁判定与 Clash 匹配链，或管理受保护域名列表</p>
+            <h2>路由规则</h2>
           </div>
-          <button id="btn-rules-autofix" class="btn btn-primary hidden">⚡ 一键补全缺失规则</button>
+          <button id="btn-rules-autofix" class="btn btn-primary hidden">一键补全缺失规则</button>
         </div>
 
         <div class="checker-bar">
@@ -329,22 +325,20 @@
                 <th>匹配规则</th>
                 <th>实际出口节点</th>
                 <th>门禁状态</th>
-                <th>操作</th>
               </tr>
             </thead>
             <tbody id="audit-tbody"></tbody>
           </table>
         </div>
       </section>
-    </main>
+      </details>
 
-    <!-- TAB 4: TRAFFIC STATS -->
-    <main id="tab-traffic" class="tab-panel">
+      </section>
+      <section role="tabpanel" id="tab-traffic" aria-labelledby="network-traffic" hidden>
       <section class="panel-card">
         <div class="panel-head-row">
           <div>
-            <h2>📊 流量统计与趋势</h2>
-            <p class="muted-sm">实时采集 Clash Verge 全量连接增量并持久化至本地 SQLite</p>
+            <h2>流量趋势</h2>
           </div>
           <div class="seg-tabs" id="range-tabs">
             <button class="seg-tab active" data-range="24h">近 24 小时</button>
@@ -373,18 +367,518 @@
           </table>
         </div>
       </section>
+      </section>
     </main>
 
     <!-- TAB 5: LOGS & SETTINGS -->
-    <main id="tab-settings" class="tab-panel">
+    <!-- TAB: SYSTEM OPTIMIZER (Swift Quit + Memory + Cache Cleaner + Startup Manager) -->
+    <main id="tab-system" class="tab-panel">
+      <nav id="system-nav" role="tablist" aria-label="系统与启动分区">
+        <button id="system-memory" role="tab" aria-controls="tab-sys-memory" aria-selected="true" tabindex="0" data-system="memory">内存与清理</button>
+        <button id="system-startup" role="tab" aria-controls="tab-sys-startup" aria-selected="false" tabindex="-1" data-system="startup">开机启动项</button>
+      </nav>
+
+      <section role="tabpanel" id="tab-sys-memory" aria-labelledby="system-memory">
+      <section class="hero-row">
+        <div>
+          <h1 class="hero-title">内存与清理</h1>
+          <div class="hero-chips">
+            <span class="meta-chip" id="sys-chip-pressure">内存压力: 检测中</span>
+            <span class="meta-chip" id="sys-chip-uptime">已连续开机: -</span>
+            <span class="meta-chip" id="sys-chip-autoquit">关窗自动退出: -</span>
+          </div>
+        </div>
+        <div class="hero-actions">
+          <button id="btn-sys-refresh" class="btn btn-outline">立即刷新</button>
+          <button id="btn-sys-scan-cache" class="btn btn-primary">扫描缓存</button>
+        </div>
+      </section>
+
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <span class="kpi-title">实时内存占用</span>
+            <span class="status-pill neutral" id="sys-mem-badge">-</span>
+          </div>
+          <div class="kpi-big" id="sys-mem-val">-</div>
+          <div class="kpi-sub" id="sys-mem-sub">压缩内存 - · Swap -</div>
+          <div class="progress-track">
+            <div class="progress-fill green" id="sys-mem-bar" style="width: 0%"></div>
+          </div>
+          <div class="kpi-foot">
+            <span id="sys-mem-foot">可用 -</span>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <span class="kpi-title">系统负载</span>
+            <span class="status-pill neutral" id="sys-load-badge">-</span>
+          </div>
+          <div class="kpi-big mono" id="sys-load-val">-</div>
+          <div class="kpi-sub" id="sys-load-sub">1m / 5m / 15m 平均负载</div>
+          <div class="progress-track"><div class="progress-fill blue" id="sys-load-bar" style="width: 25%"></div></div>
+          <div class="kpi-foot">
+            <span id="sys-uptime-foot">连续运行 - 天</span>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <span class="kpi-title">关窗自动退出</span>
+            <span class="status-pill neutral" id="sys-aq-badge">已关闭</span>
+          </div>
+          <div class="kpi-big" id="sys-aq-val">未开启</div>
+          <div class="kpi-sub" id="sys-aq-sub">白名单保护 0 个应用</div>
+          <div class="kpi-foot">
+            <span id="sys-ax-foot">辅助功能权限检测中</span><button class="link-btn" data-settings="general">设置</button>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <span class="kpi-title">可清理缓存</span>
+            <span class="status-pill neutral" id="sys-cache-badge">未扫描</span>
+          </div>
+          <div class="kpi-big" id="sys-cache-val">待扫描</div>
+          <div class="kpi-sub" id="sys-cache-sub">可释放空间</div>
+          <div class="kpi-foot">
+            <span>用户缓存、日志与废纸篓</span>
+            <button type="button" class="link-btn" id="btn-goto-cleaner">空间清理 ›</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="cache-results" hidden>
+        <div class="panel-card">
+          <div class="panel-head-row">
+            <div class="panel-title-wrap">
+              <h3>缓存清理</h3>
+            </div>
+          </div>
+
+
+          <div id="sys-cache-list" class="cache-list">
+            <div class="muted-sm">尚未扫描</div>
+          </div>
+
+          <div class="save-row sys-clean-row">
+            <button id="btn-sys-clean-cache" class="btn btn-primary" disabled>清理选中缓存</button>
+            <span id="sys-cache-toast" class="toast" role="status"></span>
+            <dialog id="sys-clean-dialog" aria-labelledby="sys-clean-title">
+              <h3 id="sys-clean-title">确认清理选中项目？</h3>
+              <p id="sys-clean-summary"></p>
+              <p>删除后无法恢复。</p>
+              <form method="dialog" class="inline-row">
+                <button value="cancel" class="btn btn-outline" autofocus>取消</button>
+                <button value="clean" class="btn btn-primary">确认清理</button>
+              </form>
+            </dialog>
+          </div>
+        </div>
+      </section>
+
       <section class="panel-card">
         <div class="panel-head-row">
           <div>
-            <h2>🚨 拦截与告警审计日志</h2>
-            <p class="muted-sm">记录每一次阻止直连、掐断 TUN 泄漏、出口 IP 异常及修复记录</p>
+            <h2>应用资源占用</h2>
           </div>
-          <button id="btn-clear-events" class="btn btn-sm btn-outline">🗑️ 清空日志</button>
+          <div class="sys-proc-tools">
+            <div class="seg-tabs" id="sys-sort-tabs">
+              <button class="seg-tab active" data-sort="rss">按内存排序</button>
+              <button class="seg-tab" data-sort="cpu">按 CPU 排序</button>
+            </div>
+            <button id="btn-sys-quit-selected" class="btn btn-sm btn-outline" disabled>退出选中应用</button>
+          </div>
         </div>
+
+        <div class="checker-bar">
+          <input id="sys-proc-search" type="text" placeholder="搜索应用或进程名，例如 Tabbit、Edge、WPS…" />
+          <span id="sys-proc-toast" class="toast"></span>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:32px;"><input type="checkbox" id="sys-proc-check-all" /></th>
+                <th>应用 / 进程</th>
+                <th>进程数</th>
+                <th>内存占用</th>
+                <th>CPU%</th>
+                <th>运行时长</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="sys-proc-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+      </section>
+
+      <section role="tabpanel" id="tab-sys-startup" aria-labelledby="system-startup" hidden>
+        <section class="hero-row">
+          <div>
+            <h1 class="hero-title">开机启动项</h1>
+            <div class="hero-chips">
+              <span class="meta-chip" id="startup-chip-enabled">已启用: -</span>
+              <span class="meta-chip" id="startup-chip-running">运行中: -</span>
+              <span class="meta-chip" id="startup-chip-rss">总内存: -</span>
+            </div>
+          </div>
+          <div class="hero-actions">
+            <button id="btn-startup-refresh" class="btn btn-outline">刷新列表</button>
+            <button id="btn-startup-open-settings" class="btn btn-primary">系统登录项设置</button>
+          </div>
+        </section>
+
+        <section class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-title">已启用项数</span>
+              <span class="status-pill neutral" id="startup-kpi-total-badge">共 - 项</span>
+            </div>
+            <div class="kpi-big" id="startup-kpi-enabled">-</div>
+            <div class="kpi-sub">含用户代理、登录项与后台助手</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-title">当前运行中</span>
+              <span class="status-pill safe" id="startup-kpi-running-badge">在线</span>
+            </div>
+            <div class="kpi-big" id="startup-kpi-running">-</div>
+            <div class="kpi-sub">仅统计正在驻留的后台服务</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-title">启动项总内存</span>
+              <span class="status-pill neutral">进程树</span>
+            </div>
+            <div class="kpi-big" id="startup-kpi-rss">-</div>
+            <div class="kpi-sub">已汇总脚本拉起的子进程占用</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-title">异常项数</span>
+              <span class="status-pill neutral" id="startup-kpi-error-badge">正常</span>
+            </div>
+            <div class="kpi-big" id="startup-kpi-error">-</div>
+            <div class="kpi-sub">退出码非 0 的已启用服务</div>
+          </div>
+        </section>
+
+        <section class="panel-card">
+          <div class="startup-toolbar">
+            <input id="startup-search" type="text" placeholder="搜索名称、label 或启动路径…" />
+            <div class="seg-tabs" id="startup-group-tabs">
+              <button class="seg-tab active" data-group="all">全部</button>
+              <button class="seg-tab" data-group="content-factory">内容工厂</button>
+              <button class="seg-tab" data-group="third-party">第三方应用</button>
+              <button class="seg-tab" data-group="ai-local">本地 AI</button>
+              <button class="seg-tab" data-group="system">系统级</button>
+              <button class="seg-tab" data-group="updater">更新器</button>
+            </div>
+          </div>
+          <div class="startup-toolbar secondary">
+            <div class="seg-tabs" id="startup-state-tabs">
+              <button class="seg-tab active" data-state="all">全部状态</button>
+              <button class="seg-tab" data-state="enabled">已启用</button>
+              <button class="seg-tab" data-state="disabled">已停用</button>
+              <button class="seg-tab" data-state="error">仅看异常</button>
+            </div>
+            <span id="startup-toast" class="toast" role="status"></span>
+          </div>
+        </section>
+
+        <div id="startup-groups-container">
+          <section class="panel-card">
+            <div class="muted-sm">正在读取启动项…</div>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <!-- TAB: SPACE CLEANER -->
+    <main id="tab-cleaner" class="tab-panel">
+      <section class="hero-row">
+        <div>
+          <h1 class="hero-title">空间清理</h1>
+          <div class="hero-chips">
+            <span class="meta-chip" id="cln-chip-disk">磁盘: 检测中</span>
+            <span class="meta-chip" id="cln-chip-est">预计可回收(估算): -</span>
+            <span class="meta-chip" id="cln-chip-time">上次扫描: 未扫描</span>
+          </div>
+        </div>
+        <div class="hero-actions">
+          <button id="btn-cln-settings" class="btn btn-outline">扫描设置</button>
+          <button id="btn-cln-scan" class="btn btn-primary">重新扫描</button>
+          <button id="btn-cln-cancel-scan" class="btn btn-outline hidden">取消扫描</button>
+        </div>
+      </section>
+
+      <section class="panel-card cln-disk-strip">
+        <div class="cln-disk-meta">
+          <strong id="cln-disk-label">磁盘使用情况</strong>
+          <span class="muted-sm" id="cln-disk-sub">点击「重新扫描」获取最新空间数据（只读扫描，绝不自动删除）</span>
+        </div>
+        <div class="progress-track cln-progress-lg">
+          <div class="progress-fill green" id="cln-disk-bar" style="width: 0%"></div>
+        </div>
+      </section>
+
+      <section class="cln-summary-chips" id="cln-summary-chips">
+        <button type="button" class="cln-chip-card" data-cln-chip="dependencies">
+          <span class="cln-chip-dot dep"></span>
+          <span class="cln-chip-title">依赖产物</span>
+          <strong class="cln-chip-val" id="cln-sum-dep">0 B</strong>
+          <span class="muted-sm" id="cln-cnt-dep">0 项</span>
+        </button>
+        <button type="button" class="cln-chip-card" data-cln-chip="junk">
+          <span class="cln-chip-dot junk"></span>
+          <span class="cln-chip-title">开发缓存</span>
+          <strong class="cln-chip-val" id="cln-sum-junk">0 B</strong>
+          <span class="muted-sm" id="cln-cnt-junk">0 项</span>
+        </button>
+        <button type="button" class="cln-chip-card" data-cln-chip="projects">
+          <span class="cln-chip-dot proj"></span>
+          <span class="cln-chip-title">闲置项目</span>
+          <strong class="cln-chip-val" id="cln-sum-proj">0 B</strong>
+          <span class="muted-sm" id="cln-cnt-proj">0 项</span>
+        </button>
+        <button type="button" class="cln-chip-card" data-cln-chip="models">
+          <span class="cln-chip-dot mod"></span>
+          <span class="cln-chip-title">本地模型</span>
+          <strong class="cln-chip-val" id="cln-sum-mod">0 B</strong>
+          <span class="muted-sm" id="cln-cnt-mod">0 项</span>
+        </button>
+      </section>
+
+      <div id="cln-warnings" class="ov-alert-item hidden"></div>
+
+      <section class="panel-card">
+        <div class="cln-scope-bar">
+          <div class="seg-tabs" id="cln-scope-tabs" role="tablist" aria-label="清理分类">
+            <button type="button" class="seg-tab active" data-cln-scope="all">全部</button>
+            <button type="button" class="seg-tab" data-cln-scope="dependencies">项目依赖</button>
+            <button type="button" class="seg-tab" data-cln-scope="junk">缓存与垃圾</button>
+            <button type="button" class="seg-tab" data-cln-scope="projects">闲置项目</button>
+            <button type="button" class="seg-tab" data-cln-scope="models">本地模型</button>
+          </div>
+          <div class="cln-view-actions">
+            <button type="button" id="btn-cln-toggle-analysis" class="btn btn-sm btn-outline">空间分析 ↗</button>
+            <button type="button" id="btn-cln-empty-trash" class="btn btn-sm btn-outline" disabled>清空废纸篓…</button>
+          </div>
+        </div>
+
+        <!-- DEFAULT LIST VIEW -->
+        <div id="cln-list-view">
+          <div class="cln-toolbar">
+            <input id="cln-search" type="text" placeholder="搜索名称、路径、模型或生态…" />
+            <select id="cln-risk-filter" class="select-input cln-select">
+              <option value="all">全部风险</option>
+              <option value="safe">安全</option>
+              <option value="low">低风险</option>
+              <option value="caution">需确认</option>
+              <option value="danger">高风险</option>
+              <option value="protected">受保护</option>
+            </select>
+            <select id="cln-stale-filter" class="select-input cln-select">
+              <option value="0">全部项目活跃度</option>
+              <option value="30">闲置 ≥ 30 天</option>
+              <option value="60">闲置 ≥ 60 天</option>
+              <option value="90" selected>闲置 ≥ 90 天</option>
+              <option value="180">闲置 ≥ 180 天</option>
+            </select>
+            <select id="cln-sort" class="select-input cln-select">
+              <option value="size">按大小排序</option>
+              <option value="age">按闲置天数排序</option>
+              <option value="name">按名称排序</option>
+            </select>
+            <label class="cln-inline-chk">
+              <input type="checkbox" id="cln-show-ignored" />
+              <span>显示已忽略</span>
+            </label>
+          </div>
+
+          <div id="cln-toast" class="toast" role="status"></div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:32px;"><input type="checkbox" id="cln-check-all" aria-label="全选当前显示的常规缓存和依赖" title="仅选择当前显示的常规缓存和依赖，手动项、项目和模型需单独选择" /></th>
+                  <th>名称 / 路径</th>
+                  <th>类型 / 状态</th>
+                  <th>最近活跃</th>
+                  <th style="text-align:right;">估算占用</th>
+                  <th style="text-align:right; width:170px;">操作</th>
+                </tr>
+              </thead>
+              <tbody id="cln-tbody">
+                <tr><td colspan="6" class="muted">尚未扫描，请点击右上角「重新扫描」开始只读分析。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="cln-more-row hidden" id="cln-more-row">
+            <button type="button" id="btn-cln-show-more" class="btn btn-sm btn-outline">展开全部</button>
+          </div>
+        </div>
+
+        <!-- SPACE ANALYSIS VIEW (Treemap + Top 10) -->
+        <div id="cln-analysis-view" hidden>
+          <div class="cln-analysis-head">
+            <div class="seg-tabs" id="cln-chart-tabs">
+              <button type="button" class="seg-tab active" data-chart="treemap">矩形树图</button>
+              <button type="button" class="seg-tab" data-chart="bars">Top 10 条形图</button>
+            </div>
+            <span class="muted-sm">估算占用（已排除软链重复计数）；点击色块返回并筛选对应条目</span>
+          </div>
+          <div class="cln-stacked-bar" id="cln-stacked-bar" aria-label="分类空间占比"></div>
+          <div class="cln-stacked-legend" id="cln-stacked-legend"></div>
+          <div id="cln-treemap-wrap" class="cln-treemap-wrap">
+            <svg id="cln-treemap-svg" viewBox="0 0 960 360" preserveAspectRatio="xMidYMid meet" role="img" aria-label="空间占用矩形树图"></svg>
+            <div id="cln-treemap-tooltip" class="cln-tooltip hidden"></div>
+          </div>
+          <div id="cln-bars-wrap" class="cln-bars-wrap hidden"></div>
+        </div>
+      </section>
+
+      <!-- Sticky Selection Bar -->
+      <div id="cln-selection-bar" class="cln-selection-bar hidden">
+        <div class="cln-sel-info">
+          <strong id="cln-sel-count">已选择 0 项</strong>
+          <span class="muted-sm" id="cln-sel-bytes">预计处理 0 B (估算)</span>
+        </div>
+        <div class="cln-sel-actions">
+          <button type="button" id="btn-cln-clear-sel" class="btn btn-sm btn-outline">清空选择</button>
+          <button type="button" id="btn-cln-preview" class="btn btn-primary">查看清理计划 →</button>
+        </div>
+      </div>
+
+      <!-- Cleanup History -->
+      <details class="panel-card cln-history-card" id="cln-history-details">
+        <summary>清理历史（<span id="cln-hist-summary">0 次 · 已清理 0 B · 移入废纸篓 0 B</span>）</summary>
+        <div class="cln-history-head">
+          <span class="muted-sm">仅保留最近 90 天 / 500 批次；移入废纸篓不计入「已清理」空间；磁盘卷差值为系统观测值。</span>
+          <button type="button" id="btn-cln-clear-history" class="btn btn-sm btn-outline">清空历史</button>
+        </div>
+        <div id="cln-history-list" class="cln-history-list">
+          <div class="muted-sm">暂无清理记录</div>
+        </div>
+      </details>
+
+      <!-- Preview & Execution Dialog -->
+      <dialog id="cln-preview-dialog" class="cln-dialog" aria-labelledby="cln-preview-title">
+        <h3 id="cln-preview-title">清理计划预览</h3>
+        <div id="cln-preview-summary" class="cln-preview-summary"></div>
+        <div id="cln-preview-warnings" class="ov-alert-item hidden"></div>
+        <div id="cln-preview-targets" class="cln-preview-list"></div>
+        <div id="cln-preview-conflicts" class="cln-conflict-box hidden"></div>
+        <div id="cln-exec-progress" class="cln-exec-progress hidden">
+          <div class="progress-track"><div class="progress-fill green" id="cln-exec-bar" style="width: 0%"></div></div>
+          <div class="muted-sm" id="cln-exec-label">正在执行…</div>
+        </div>
+        <div class="cln-dialog-actions">
+          <button type="button" id="btn-cln-cancel-exec" class="btn btn-outline hidden">取消后续</button>
+          <button type="button" id="btn-cln-close-preview" class="btn btn-outline">关闭</button>
+          <button type="button" id="btn-cln-confirm-exec" class="btn btn-primary">确认执行清理</button>
+        </div>
+      </dialog>
+
+      <!-- Standalone Empty Trash Dialog -->
+      <dialog id="cln-trash-dialog" class="cln-dialog" aria-labelledby="cln-trash-title">
+        <h3 id="cln-trash-title">确认永久清空废纸篓？</h3>
+        <p id="cln-trash-summary" class="muted-sm"></p>
+        <p class="cln-danger-note">此操作不可恢复，且仅清理上次扫描时确认的废纸篓项目。</p>
+        <div class="cln-dialog-actions">
+          <button type="button" id="btn-cln-trash-cancel" class="btn btn-outline">取消</button>
+          <button type="button" id="btn-cln-trash-confirm" class="btn btn-danger">确认永久清空</button>
+        </div>
+      </dialog>
+
+      <!-- Cleaner Settings Dialog -->
+      <dialog id="cln-settings-dialog" class="cln-dialog" aria-labelledby="cln-settings-title">
+        <h3 id="cln-settings-title">空间清理扫描设置</h3>
+        <div class="cln-settings-body">
+          <label for="cln-cfg-projects">代码项目根目录（每行一个绝对路径）</label>
+          <textarea id="cln-cfg-projects" rows="3" placeholder="/Users/you/coding"></textarea>
+          <div id="cln-discovered-roots" class="cln-discovered-roots"></div>
+
+          <label for="cln-cfg-models">自定义模型库目录（每行一个绝对路径）</label>
+          <textarea id="cln-cfg-models" rows="2" placeholder="/Users/you/Models"></textarea>
+
+          <label for="cln-cfg-excludes">保护/排除路径（每行一个绝对路径，永不删除）</label>
+          <textarea id="cln-cfg-excludes" rows="3"></textarea>
+
+          <label for="cln-cfg-stale">默认闲置项目阈值（天）</label>
+          <select id="cln-cfg-stale" class="select-input">
+            <option value="30">30 天</option>
+            <option value="60">60 天</option>
+            <option value="90">90 天（默认）</option>
+            <option value="180">180 天</option>
+          </select>
+
+          <div class="cln-ignored-wrap">
+            <div class="settings-section-title">已永久忽略的路径</div>
+            <div id="cln-ignored-tags" class="whitelist-tags"></div>
+          </div>
+        </div>
+        <div class="cln-dialog-actions">
+          <button type="button" id="btn-cln-cfg-cancel" class="btn btn-outline">取消</button>
+          <button type="button" id="btn-cln-cfg-save" class="btn btn-primary">保存设置</button>
+        </div>
+      </dialog>
+    </main>
+
+    <!-- TAB: SETTINGS -->
+    <main id="tab-settings" class="tab-panel">
+      <div id="save-toast" role="status"></div>
+      <div data-preferences="general">
+        <section class="panel-card">
+          <h2>外观与启动</h2>
+          <label class="toggle-item"><input id="btn-theme-toggle" type="checkbox"><strong>深色模式</strong></label>
+          <label class="toggle-item"><input id="btn-mask-ip" type="checkbox"><strong>隐藏 IP 地址</strong></label>
+          <label class="toggle-item">
+            <input type="checkbox" id="cfg-launch-at-login" />
+            <div>
+              <strong>登录时启动</strong>
+            </div>
+          </label>
+          <button id="restart-interface" class="btn btn-outline" hidden>重启界面（保留代理）</button>
+        </section>
+        <div class="panel-card">
+          <div class="panel-head-row">
+            <div class="panel-title-wrap">
+              <h3>关窗自动退出</h3>
+            </div>
+            <span class="status-pill neutral" id="sys-aq-card-pill">已关闭</span>
+          </div>
+
+          <label class="toggle-item sys-toggle-gap">
+            <input type="checkbox" id="sys-autoquit-enabled" />
+            <div>
+              <strong>关闭最后一个窗口时退出应用</strong>
+              <span>保留未保存提示</span>
+            </div>
+          </label>
+
+          <div id="sys-ax-banner" class="ov-alert-item hidden">
+            <div><strong>当前版本尚未获得辅助功能权限。</strong> 如果开关已打开，请在系统设置中移除旧条目，重新添加下方应用并开启权限。<div id="sys-ax-path"></div></div>
+            <button id="btn-sys-grant-ax" class="btn btn-sm btn-outline sys-ax-btn">打开辅助功能设置</button>
+            <button id="btn-sys-check-ax" class="btn btn-sm btn-outline">重新检测</button>
+          </div>
+
+          <div class="settings-section-title">保持后台运行的应用</div>
+          <div id="sys-whitelist-tags" class="whitelist-tags"></div>
+          <div class="inline-row sys-wl-add">
+            <input id="sys-wl-input" type="text" placeholder="应用名称，如 Preview" />
+            <button id="btn-sys-wl-add" class="btn btn-outline">加入白名单</button>
+          </div>
+        </div>
+
+        <details class="panel-card" id="event-log">
+          <summary>审计日志</summary>
+          <div class="log-tools"><button id="btn-clear-events" class="btn btn-sm btn-outline">清空日志</button></div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -399,102 +893,112 @@
             <tbody id="events-tbody"></tbody>
           </table>
         </div>
-      </section>
+        </details>
+      </div>
 
-      <section class="panel-card">
-        <div class="panel-head-row">
-          <div>
-            <h2>⚙️ 系统与门禁设置</h2>
-            <p class="muted-sm">管理开机启动、系统代理接管、风控拦截策略及端口配置</p>
-          </div>
-        </div>
-
-        <div class="settings-section-title">系统与启动</div>
-        <div class="settings-grid">
-          <label class="toggle-item">
-            <input type="checkbox" id="cfg-launch-at-login" />
-            <div>
-              <strong>🚀 开机自动启动</strong>
-              <span>登录系统时自动启动 ClaudeGate 托盘/菜单栏哨兵（与托盘同步）</span>
-            </div>
-          </label>
+      <div data-preferences="network" hidden>
+        <section class="panel-card">
+          <h2>代理与通知</h2>
           <label class="toggle-item">
             <input type="checkbox" id="cfg-sys-proxy" />
             <div>
-              <strong>🔌 系统代理接管</strong>
-              <span>将系统 HTTP/HTTPS 代理指向门禁端口以启用 0 字节事前拦截</span>
+              <strong>系统代理接管</strong>
             </div>
           </label>
           <label class="toggle-item">
             <input type="checkbox" id="cfg-notify" />
             <div>
-              <strong>🔔 原生桌面通知与提示音</strong>
-              <span>拦截直连、未走代理或出口异常时立即弹窗并发出警示音</span>
+              <strong>门禁通知与提示音</strong>
             </div>
           </label>
-        </div>
 
-        <div class="settings-section-title">门禁与防封策略</div>
-        <div class="settings-grid two">
-          <label class="toggle-item">
-            <input type="checkbox" id="cfg-strict-mode" />
+        </section>
+        <section class="panel-card">
+          <h2>出口与门禁</h2>
+          <div class="settings-fields">
             <div>
-              <strong>🛡️ 严格模式 (Strict Mode)</strong>
-              <span>遇到出口 IP 未知、跨国跳变或自动测速策略组时也直接拦截</span>
+              <label for="cfg-region">受保护域名的出口区域</label>
+              <select id="cfg-region" class="select-input">
+                <option value="">不限区域</option>
+                <option value="JP">日本 · JP</option><option value="US">美国 · US</option>
+                <option value="SG">新加坡 · SG</option><option value="TW">台湾 · TW</option>
+                <option value="GB">英国 · GB</option><option value="DE">德国 · DE</option>
+                <option value="CA">加拿大 · CA</option><option value="KR">韩国 · KR</option>
+                <option value="AU">澳大利亚 · AU</option>
+              </select>
             </div>
-          </label>
-          <label class="toggle-item">
-            <input type="checkbox" id="cfg-auto-kill" />
+            <div><strong id="region-status" role="status"></strong>
+              <p class="muted-sm">出口不符或核验失败时暂停访问。TUN 仅能轮询断开，分流出口可能不同。</p>
+            </div>
+          </div>
+          <div class="settings-section-title">门禁策略</div>
+          <div>
+            <label class="toggle-item">
+              <input type="checkbox" id="cfg-strict-mode" />
+              <div>
+                <strong>严格模式</strong>
+                <span>遇到出口 IP 未知、跨国跳变或自动测速策略组时也直接拦截</span>
+              </div>
+            </label>
+            <label class="toggle-item">
+              <input type="checkbox" id="cfg-auto-kill" />
+              <div>
+                <strong>断开 TUN 直连泄漏</strong>
+              </div>
+            </label>
+          </div>
+
+          <div class="settings-fields">
             <div>
-              <strong>⚡ 自动掐断 TUN 直连泄漏</strong>
-              <span>发现任何进程绕过代理直连 Claude 域名时，自动强行关闭该连接</span>
+              <label for="cfg-probe-interval">出口 IP 自动探测间隔</label>
+              <select id="cfg-probe-interval" class="select-input">
+                <option value="15">每 15 秒</option>
+                <option value="30">每 30 秒（默认）</option>
+                <option value="60">每 60 秒</option>
+                <option value="120">每 120 秒</option>
+              </select>
             </div>
-          </label>
-        </div>
-
-        <div class="settings-fields">
-          <div>
-            <label>出口 IP 自动探测间隔</label>
-            <select id="cfg-probe-interval" class="select-input">
-              <option value="15">每 15 秒</option>
-              <option value="30">每 30 秒（默认）</option>
-              <option value="60">每 60 秒</option>
-              <option value="120">每 120 秒</option>
-            </select>
-          </div>
-          <div>
-            <label>受限出口国家/地区代码（逗号分隔）</label>
-            <input id="cfg-banned-countries" type="text" placeholder="CN,HK,MO,RU,KP,IR,BY,SY,CU" />
-          </div>
-        </div>
-
-        <div class="settings-section-title">端口与受保护域名（端口修改后重启 App 生效）</div>
-        <div class="settings-fields three">
-          <div>
-            <label>门禁代理端口 (HTTP/SOCKS5)</label>
-            <input id="cfg-proxy-port" type="number" min="1024" max="65535" placeholder="17890" />
-          </div>
-          <div>
-            <label>上游 Clash Verge 端口</label>
-            <input id="cfg-upstream-port" type="number" min="1024" max="65535" placeholder="7897" />
-          </div>
-          <div>
-            <label>新增受保护域名</label>
-            <div class="inline-row">
-              <input id="cfg-new-domain" type="text" placeholder="例如 anthropic.org" />
-              <button id="btn-add-domain" class="btn btn-outline">添加</button>
+            <div>
+              <label for="cfg-banned-countries">受限出口国家/地区代码（逗号分隔）</label>
+              <input id="cfg-banned-countries" type="text" placeholder="CN,HK,MO,RU,KP,IR,BY,SY,CU" />
             </div>
           </div>
-        </div>
 
-        <div class="save-row">
-          <button id="btn-save-config" class="btn btn-primary">💾 保存设置</button>
-          <span id="save-toast" class="toast"></span>
-        </div>
-      </section>
+          <div class="settings-section-title">端口 · 重启后生效</div>
+          <div class="settings-fields">
+            <div>
+              <label for="cfg-proxy-port">门禁代理端口 (HTTP/SOCKS5)</label>
+              <input id="cfg-proxy-port" type="number" min="1024" max="65535" placeholder="17890" />
+            </div>
+            <div>
+              <label for="cfg-upstream-port">上游 Clash Verge 端口</label>
+              <input id="cfg-upstream-port" type="number" min="1024" max="65535" placeholder="7897" />
+            </div>
+          </div>
+
+          <div class="save-row">
+            <button id="btn-save-config" class="btn btn-primary">保存设置</button>
+          </div>
+        </section>
+        <section class="panel-card">
+          <h2>受保护域名</h2>
+          <div class="inline-row domain-entry">
+            <input id="cfg-new-domain" type="text" aria-label="新增受保护域名" placeholder="例如 anthropic.org" />
+            <button id="btn-add-domain" class="btn btn-outline">添加</button>
+          </div>
+          <div id="protected-domains" class="whitelist-tags"></div>
+        </section>
+      </div>
     </main>
   </div>
 
+  <dialog id="confirm-action" aria-labelledby="confirm-title">
+    <h3 id="confirm-title"></h3>
+    <form method="dialog" class="inline-row">
+      <button value="cancel" class="btn btn-outline" autofocus>取消</button>
+      <button value="accept" class="btn btn-primary">确认</button>
+    </form>
+  </dialog>
   <script src="/app.js"></script>
 </body>
 </html>

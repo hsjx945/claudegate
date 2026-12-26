@@ -18,7 +18,7 @@
     "win32"
   ],
   "engines": {
-    "node": ">=22.5.0"
+    "node": "^22.13.0 || >=23.4.0"
   },
   "keywords": [
     "claude",
@@ -45,7 +45,7 @@
     "build": "tsc",
     "build:app": "bash scripts/build-app.sh",
     "build:win": "powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1",
-    "app": "bash scripts/build-app.sh && open build/ClaudeGate.app",
+    "app": "bash scripts/build-app.sh && open build/DevDock.app",
     "start": "node dist/src/index.js start",
     "dev": "tsc && node dist/src/index.js start",
     "check": "node dist/src/index.js check",

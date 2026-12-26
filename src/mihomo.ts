@@ -1,3 +1,4 @@
+import { readResponse } from "./http-response.js";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -168,18 +169,18 @@ export class MihomoClient {
   private endpoint: MihomoEndpoint;
   private readonly timeoutMs = 3000;
 
-  constructor(config: AppConfig, customEndpoint?: MihomoEndpoint) {
+  constructor(config: AppConfig, private readonly customEndpoint?: MihomoEndpoint) {
     this.config = config;
     this.endpoint = customEndpoint || discoverMihomoEndpoint(config);
   }
 
   updateConfig(config: AppConfig): void {
     this.config = config;
-    this.endpoint = discoverMihomoEndpoint(config);
+    this.endpoint = this.customEndpoint ?? discoverMihomoEndpoint(config);
   }
 
   refreshEndpoint(): MihomoEndpoint {
-    this.endpoint = discoverMihomoEndpoint(this.config);
+    this.endpoint = this.customEndpoint ?? discoverMihomoEndpoint(this.config);
     return this.endpoint;
   }
 
@@ -224,35 +225,27 @@ export class MihomoClient {
         };
       }
 
+      options.signal = AbortSignal.timeout(reqTimeout);
       const req = http.request(options, (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          const status = res.statusCode || 0;
-          if (status >= 400) {
-            reject(new Error(`Mihomo HTTP ${status} on ${method} ${reqPath}: ${text.slice(0, 200)}`));
-            return;
-          }
-          if (!text.trim()) {
+        const status = res.statusCode || 0;
+        if (status < 200 || status >= 300) {
+          res.destroy();
+          reject(new Error(`Mihomo HTTP ${status} on ${method} ${reqPath}`));
+          return;
+        }
+        readResponse(res, 64 * 1024 * 1024).then(text => {
+          if (!text.trim() && method !== "GET") {
             resolve(undefined as T);
             return;
           }
           try {
             resolve(JSON.parse(text) as T);
-          } catch (err) {
-            reject(new Error(`Invalid JSON from Mihomo ${reqPath}: ${(err as Error).message}`));
+          } catch {
+            reject(new Error(`Invalid JSON from Mihomo ${reqPath}`));
           }
-        });
+        }, reject);
       });
-
-      req.setTimeout(reqTimeout, () => {
-        req.destroy(new Error(`Mihomo request timeout (${reqTimeout}ms): ${method} ${reqPath}`));
-      });
-
-      req.on("error", (err) => {
-        reject(err);
-      });
+      req.on("error", reject);
 
       if (payload !== undefined) {
         req.write(payload);

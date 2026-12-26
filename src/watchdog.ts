@@ -26,14 +26,14 @@ export class Watchdog {
 
   private tickTimer: NodeJS.Timeout | null = null;
   private ipTimer: NodeJS.Timeout | null = null;
+  private probeFailures = 0;
   private flushTimer: NodeJS.Timeout | null = null;
   private pruneTimer: NodeJS.Timeout | null = null;
-  private ticking = false;
+  private syncing: Promise<void> | null = null;
 
   private cachedRules: MihomoRule[] = [];
   private lastRulesFetchAt = 0;
   private lastMode = "";
-  private lastPrimaryLeaf = "";
   private lastBannedIpLog = { key: "", at: 0 };
   private wasClashConnected: boolean | null = null;
   private lastOfflineAlertAt = 0;
@@ -42,7 +42,18 @@ export class Watchdog {
 
   private trackedConns = new Map<string, TrackedConn>();
   private pendingDeltas = new Map<string, TrafficDelta>();
-  private killedConnIds = new Set<string>();
+  private reportedLeaks = new Set<string>();
+  private lastTick = Date.now();
+
+  private pathRevision = 0;
+  async networkChanged(): Promise<void> {
+    const revision = ++this.pathRevision;
+    this.guard.setRefreshing(true);
+    await this.syncOnce(true);
+    if (revision !== this.pathRevision) return;
+    this.guard.setRefreshing(false);
+    await this.probeIpNow();
+  }
 
   constructor(
     config: AppConfig,
@@ -62,19 +73,37 @@ export class Watchdog {
 
   updateConfig(config: AppConfig): void {
     const prevIpInterval = this.config.exitIpProbeIntervalSec;
+    const regionChanged = this.config.preferredRegion !== config.preferredRegion;
+    const upstreamChanged =
+      config.upstreamHost !== this.config.upstreamHost ||
+      config.upstreamPort !== this.config.upstreamPort;
     this.config = config;
     this.mihomo.updateConfig(config);
     this.exitIpProber.updateConfig(config);
     this.guard.updateConfig(config);
     this.notifier.setEnabled(config.notificationsEnabled);
 
-    if (this.ipTimer && prevIpInterval !== config.exitIpProbeIntervalSec) {
-      clearInterval(this.ipTimer);
-      const ipMs = Math.max(10, config.exitIpProbeIntervalSec || 30) * 1000;
-      this.ipTimer = setInterval(() => {
-        void this.probeIpNow();
-      }, ipMs);
+    if (this.tickTimer && (upstreamChanged || regionChanged)) {
+      void this.probeIpNow();
+    } else if (this.tickTimer && prevIpInterval !== config.exitIpProbeIntervalSec) {
+      this.scheduleProbe();
     }
+  }
+
+  // One deadline shared by periodic checks, node changes and retries.
+  private scheduleProbe(): void {
+    if (!this.tickTimer) return;
+    if (this.ipTimer) clearTimeout(this.ipTimer);
+    const state = this.guard.getExitIpState();
+    const region = this.guard.regionPolicy;
+    let delay = Math.max(10, this.config.exitIpProbeIntervalSec || 30);
+    if (this.probeFailures) {
+      delay = Math.min(delay, 10 * 2 ** (this.probeFailures - 1));
+    } else if (state.countryJumped && region.expected && region.actual === region.expected) {
+      // Preserve strict jump protection until a second reading proves stability.
+      delay = 5;
+    }
+    this.ipTimer = setTimeout(() => void this.probeIpNow(), delay * 1000);
   }
 
   async start(): Promise<void> {
@@ -82,14 +111,17 @@ export class Watchdog {
     await this.syncOnce();
     await this.probeIpNow();
 
+    this.lastTick = Date.now(); // Initial probing time is not a sleep/wake event.
     this.tickTimer = setInterval(() => {
-      void this.syncOnce();
+      const now = Date.now();
+      const gap = now - this.lastTick;
+      this.lastTick = now;
+      if (this.guard.paused) this.guard.checkRegion();
+      if (gap > 4000 || gap < 0) void this.networkChanged();
+      else void this.syncOnce();
     }, 1000);
 
-    const ipMs = Math.max(10, this.config.exitIpProbeIntervalSec || 30) * 1000;
-    this.ipTimer = setInterval(() => {
-      void this.probeIpNow();
-    }, ipMs);
+    this.scheduleProbe();
 
     this.flushTimer = setInterval(() => {
       this.flushTraffic();
@@ -106,7 +138,7 @@ export class Watchdog {
       this.tickTimer = null;
     }
     if (this.ipTimer) {
-      clearInterval(this.ipTimer);
+      clearTimeout(this.ipTimer);
       this.ipTimer = null;
     }
     if (this.flushTimer) {
@@ -123,18 +155,42 @@ export class Watchdog {
   flushTraffic(): void {
     if (this.pendingDeltas.size === 0) return;
     const batch = Array.from(this.pendingDeltas.values());
-    this.pendingDeltas.clear();
     this.store.recordTrafficDeltas(batch);
+    this.pendingDeltas.clear();
   }
 
+  private probing: Promise<void> | null = null;
   async probeIpNow(clearJump = false): Promise<void> {
+    if (this.probing) return this.probing;
+    const run = async () => {
+      // Do not associate a previous node's in-flight probe with its replacement.
+      let generation: number;
+      do {
+        generation = this.guard.probeGeneration;
+        await this.applyProbe(generation, clearJump);
+      } while (generation !== this.guard.probeGeneration);
+    };
+    this.probing = run();
+    try {
+      await this.probing;
+    } finally {
+      this.probing = null;
+      this.scheduleProbe();
+    }
+  }
+
+  private async applyProbe(generation: number, clearJump: boolean) {
     if (clearJump) {
       this.exitIpProber.clearCountryJump();
     }
-    const state = await this.exitIpProber.probeNow();
+    const state = await this.exitIpProber.probeNow(this.guard.getClashSnapshot(),
+      () => generation === this.guard.probeGeneration);
+    if (generation !== this.guard.probeGeneration) return;
     this.guard.updateExitIpState(state);
 
-    if (state.current && this.config.bannedCountries.includes(state.current.countryCode.toUpperCase())) {
+    this.probeFailures = state.lastError ? Math.min(7, this.probeFailures + 1) : 0;
+
+    if (!state.lastError && state.current && this.config.bannedCountries.includes(state.current.countryCode.toUpperCase())) {
       const nodeInfo = this.guard.getPrimaryClaudeNodeInfo();
       const dedupKey = `${state.current.ip}:${state.current.countryCode}`;
       const now = Date.now();
@@ -158,14 +214,31 @@ export class Watchdog {
           process: "exit-ip-prober",
         });
       }
-      this.notifier.notify("watchdog_ip:banned", "ClaudeGate 出口 IP 告警", `${state.current.countryCode} · ${state.current.ip}`, msg, true);
+      this.notifier.notify("watchdog_ip:banned", "DevDock 出口 IP 告警", `${state.current.countryCode} · ${state.current.ip}`, msg, true);
     }
   }
 
   async syncOnce(forceRulesRefresh = false): Promise<void> {
-    if (this.ticking) return;
-    this.ticking = true;
+    // A manual repair must see a completed snapshot, even during a timer tick.
+    if (this.syncing) {
+      if (!forceRulesRefresh) return this.syncing;
+      await this.syncing;
+    }
+    if (!this.syncing) {
+      this.syncing = this.collectSnapshot(forceRulesRefresh).finally(() => { this.syncing = null; });
+    }
+    return this.syncing;
+  }
 
+  private retryingController = false;
+  get verifyingNetwork(): boolean {
+    const clash = this.guard.getClashSnapshot();
+    if (!clash.connected) return this.retryingController || this.wasClashConnected === null;
+    return !!this.probing && !this.guard.regionPolicy.actual && !this.guard.getExitIpState().lastError;
+  }
+
+  private async collectSnapshot(forceRulesRefresh: boolean, retry = true): Promise<void> {
+    let stage = "控制接口";
     try {
       const [versionRes, configsRes, proxiesRes] = await Promise.all([
         this.mihomo.getVersion(),
@@ -175,11 +248,14 @@ export class Watchdog {
 
       const now = Date.now();
       const modeChanged = this.lastMode && this.lastMode !== configsRes.mode;
-      if (forceRulesRefresh || this.cachedRules.length === 0 || modeChanged || now - this.lastRulesFetchAt > 15_000) {
+      if (forceRulesRefresh || this.wasClashConnected === false || this.cachedRules.length === 0 || modeChanged || now - this.lastRulesFetchAt > 15_000) {
+        stage = "规则读取";
         this.cachedRules = await this.mihomo.getRules();
         this.lastRulesFetchAt = now;
       }
 
+      stage = "路由更新";
+      const generation = this.guard.probeGeneration;
       this.guard.updateClashSnapshot({
         connected: true,
         version: versionRes.version || "unknown",
@@ -196,7 +272,7 @@ export class Watchdog {
         this.lastMode = currentMode;
 
         if (currentMode === "direct") {
-          const msg = "检测到 Clash Verge 切换为了【直连模式 (Direct)】，ClaudeGate 已自动启用全拦截防止封号！";
+          const msg = "检测到 Clash Verge 切换为了【直连模式 (Direct)】，DevDock 已自动启用全拦截防止封号！";
           const fix = "请在 Clash Verge 切回「规则模式 (Rule)」，或在控制台点击「一键切回规则模式」。";
           this.store.recordGuardEvent({
             ts: new Date().toISOString(),
@@ -225,20 +301,21 @@ export class Watchdog {
         }
       }
 
-      // Detect Claude node change -> trigger exit IP re-probe
-      const primary = this.guard.getPrimaryClaudeNodeInfo();
-      if (this.lastPrimaryLeaf && primary.leaf && primary.leaf !== this.lastPrimaryLeaf) {
-        this.lastPrimaryLeaf = primary.leaf;
+      if (this.wasClashConnected === true && generation !== this.guard.probeGeneration) {
         void this.probeIpNow();
-      } else if (!this.lastPrimaryLeaf && primary.leaf) {
-        this.lastPrimaryLeaf = primary.leaf;
       }
 
       // Poll connections for traffic accounting & TUN direct leak kill
+      stage = "连接列表读取";
       const connSnap = await this.mihomo.getConnections();
+      stage = "连接巡检";
       await this.processConnections(connSnap.connections || [], currentMode);
 
+      const reconnected = this.wasClashConnected === false;
       this.wasClashConnected = true;
+      if (reconnected) {
+        void this.probeIpNow();
+      }
 
       // Alert if neither TUN nor local proxy is active (traffic bypasses proxy completely)
       if (process.env.CLAUDEBAN_NO_NOTIFY !== "1" && !configsRes.tun?.enable && now - this.lastNoProxyCheckAt > 10_000) {
@@ -257,7 +334,7 @@ export class Watchdog {
                 action: "WARN",
                 reasonCode: "NO_PROXY_ACTIVE",
                 message: noProxyMsg,
-                fixHint: "请在 Clash Verge 开启 TUN，或一键将系统代理接入 ClaudeGate。",
+                fixHint: "请在 Clash Verge 开启 TUN，或一键将系统代理接入 DevDock。",
                 clashMode: currentMode,
                 node: "DIRECT",
                 exitIp: this.exitIpProber.getState().current?.ip || "",
@@ -286,12 +363,24 @@ export class Watchdog {
         lastError: errMsg,
       });
 
+      // Fail closed immediately. Clash may still be creating its Unix socket
+      // during login, so rediscover it before declaring a lasting outage.
+      if (retry && this.wasClashConnected !== false && stage !== "连接巡检" && stage !== "路由更新") {
+        this.retryingController = true;
+        try {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          this.mihomo.refreshEndpoint();
+          return await this.collectSnapshot(true, false);
+        } finally {
+          this.retryingController = false;
+        }
+      }
       const now = Date.now();
       if (this.wasClashConnected !== false || now - this.lastOfflineAlertAt > 5 * 60_000) {
         this.wasClashConnected = false;
         this.lastOfflineAlertAt = now;
         const offlineMsg =
-          "Clash Verge Rev 未运行或控制接口已断开，当前网络可能未受代理保护！若继续直接访问 Claude 将存在极高封号风险。";
+          `Clash ${stage}失败，无法核验当前路由，受管访问已暂停。`;
         this.store.recordGuardEvent({
           ts: new Date().toISOString(),
           domain: "claude.ai",
@@ -308,8 +397,8 @@ export class Watchdog {
         });
         this.notifier.notify(
           "watchdog_clash:offline",
-          "警告：Clash Verge 未运行或已断开！",
-          "网络未经过代理保护",
+          "DevDock 路由核验失败",
+          `Clash ${stage}失败`,
           offlineMsg,
           true
         );
@@ -317,8 +406,6 @@ export class Watchdog {
 
       // Try re-discovering socket on disconnect
       this.mihomo.refreshEndpoint();
-    } finally {
-      this.ticking = false;
     }
   }
 
@@ -387,14 +474,18 @@ export class Watchdog {
         }
       }
 
-      // Check for TUN / direct leaks on protected Claude domains!
-      const isDirectChain =
-        chains.length === 0 || chains.some((c) => normalizeType(c) === "DIRECT");
+      const isDirectChain = chains.length === 0 || chains.some(c => normalizeType(c) === "DIRECT");
+      if (isClaude && !isDirectChain && this.guard.evaluate(domain).action === "BLOCK") {
+        // Retry on the next snapshot if the controller failed to close the flow.
+        try { await this.mihomo.closeConnection(conn.id); } catch { /* connection may already be gone */ }
+        continue;
+      }
 
-      if (isClaude && isDirectChain && !this.killedConnIds.has(conn.id)) {
-        this.killedConnIds.add(conn.id);
+      // Check for TUN / direct leaks on protected Claude domains!
+
+      if (isClaude && isDirectChain) {
         let killed = false;
-        if (this.config.autoKillDirectLeaks) {
+        if (this.guard.paused || this.config.autoKillDirectLeaks) {
           try {
             await this.mihomo.closeConnection(conn.id);
             killed = true;
@@ -403,9 +494,12 @@ export class Watchdog {
           }
         }
 
+        // Deduplicate alerts, never suppress a retry while the flow is still present.
+        if (this.reportedLeaks.has(conn.id)) continue;
+        this.reportedLeaks.add(conn.id);
         const action = killed ? "KILL" : "WARN";
-        const msg = `${killed ? "已强行掐断" : "检测到"}直连泄漏连接：进程「${proc}」正通过 DIRECT 直连访问 ${domain}！`;
-        const fix = `请将该进程的网络代理配置到 ClaudeGate (127.0.0.1:${this.config.proxyPort})，并检查 Clash Verge 规则确保 ${protectedMatch?.domain || domain} 走合规节点。`;
+        const msg = `${killed ? "已请求断开" : "检测到"}直连泄漏连接：进程「${proc}」正通过 DIRECT 直连访问 ${domain}！`;
+        const fix = `请将该进程的网络代理配置到 DevDock (127.0.0.1:${this.config.proxyPort})，并检查 Clash Verge 规则确保 ${protectedMatch?.domain || domain} 走合规节点。`;
 
         this.store.recordGuardEvent({
           ts: new Date().toISOString(),
@@ -424,7 +518,7 @@ export class Watchdog {
 
         this.notifier.notify(
           `watchdog_tun:${domain}:${proc}`,
-          "拦截到 Claude 直连泄漏！",
+          "检测到 Claude 直连风险",
           `${proc} -> ${domain}`,
           msg,
           true
@@ -436,7 +530,7 @@ export class Watchdog {
     for (const id of this.trackedConns.keys()) {
       if (!activeIds.has(id)) {
         this.trackedConns.delete(id);
-        this.killedConnIds.delete(id);
+        this.reportedLeaks.delete(id);
       }
     }
   }

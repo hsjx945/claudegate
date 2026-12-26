@@ -1,3 +1,5 @@
+import { connectAccepted, maxConnectHeader } from "./connect-probe.js";
+import { closeStats, deferSocketClose } from "./socket-close.js";
 import net from "node:net";
 import { normalizeHost, type AppConfig } from "./config.js";
 import type { Store } from "./db.js";
@@ -15,6 +17,7 @@ export interface GateProxyStats {
   upBytes: number;
   downBytes: number;
   activeConnections: number;
+  socketClose?: ReturnType<typeof closeStats>;
 }
 
 function escapeHtml(text: string): string {
@@ -30,7 +33,7 @@ function renderHtmlBlockPage(decision: GuardDecision, dashboardPort: number): st
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <title>ClaudeGate 门禁已拦截直连风险</title>
+  <title>DevDock 门禁已拦截直连风险</title>
   <style>
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: #0d1117; color: #e6edf3; display: flex; align-items: center; justify-content: center; min-height: 100vh; }
     .card { max-width: 680px; background: #161b22; border: 1px solid #f85149; border-radius: 12px; padding: 28px 32px; box-shadow: 0 12px 32px rgba(0,0,0,0.45); }
@@ -48,7 +51,7 @@ function renderHtmlBlockPage(decision: GuardDecision, dashboardPort: number): st
     <h1>已阻止访问 ${escapeHtml(decision.domain)}（防封号保护）</h1>
     <p>${escapeHtml(decision.message)}</p>
     <div class="box">${escapeHtml(decision.fixHint)}</div>
-    <a class="btn" href="http://127.0.0.1:${dashboardPort}/" target="_blank">打开 ClaudeGate 控制台修复</a>
+    <a class="btn" href="http://127.0.0.1:${dashboardPort}/" target="_blank">打开 DevDock 控制台修复</a>
     <div class="meta">当前 Clash 模式: ${escapeHtml(decision.clashMode)} | 出口 IP: ${escapeHtml(decision.exitIp || "未知")} (${escapeHtml(decision.exitCountry || "-")})</div>
   </div>
 </body>
@@ -56,23 +59,11 @@ function renderHtmlBlockPage(decision: GuardDecision, dashboardPort: number): st
 }
 
 function parseTargetHostPort(rawHostPort: string, defaultPort: number): { host: string; port: number } {
-  const trimmed = rawHostPort.trim();
-  if (trimmed.startsWith("[")) {
-    const end = trimmed.indexOf("]");
-    if (end !== -1) {
-      const host = trimmed.slice(1, end);
-      const rest = trimmed.slice(end + 1);
-      const port = rest.startsWith(":") ? Number(rest.slice(1)) || defaultPort : defaultPort;
-      return { host: normalizeHost(host), port };
-    }
-  }
-  const idx = trimmed.lastIndexOf(":");
-  if (idx > 0 && !trimmed.slice(0, idx).includes(":")) {
-    const host = trimmed.slice(0, idx);
-    const port = Number(trimmed.slice(idx + 1)) || defaultPort;
-    return { host: normalizeHost(host), port };
-  }
-  return { host: normalizeHost(trimmed), port: defaultPort };
+  const match = /^(?:\[([^\]]+)\]|([^:\s\[\]\/?#@]+))(?::([0-9]+))?$/.exec(rawHostPort.trim());
+  if (!match || (match[1] && !net.isIPv6(match[1]))) return { host:"", port:0 };
+  const port = match[3] === undefined ? defaultPort : Number(match[3]);
+  if (port < 1 || port > 65535) return { host:"", port:0 };
+  return { host:normalizeHost(match[1] || match[2]), port };
 }
 
 export class GateProxyServer {
@@ -95,9 +86,23 @@ export class GateProxyServer {
     activeConnections: 0,
   };
 
-  constructor(config: AppConfig, guard: GuardEngine, store: Store, notifier: MacNotifier) {
+  private protectedClients = new Map<net.Socket, string>();
+  constructor(config: AppConfig, guard: GuardEngine, store: Store, notifier: MacNotifier,
+              private readonly refreshRoute?: () => Promise<void>) {
     this.config = config;
     this.guard = guard;
+    const pause = () => {
+      for (const socket of this.protectedClients.keys()) socket.destroy();
+    };
+    guard.approval?.onPause(pause);
+    guard.onRegionPause(pause);
+    guard.onPolicyChange(() => {
+      const blocked = new Map<string, boolean>();
+      for (const [socket, host] of this.protectedClients) {
+        if (!blocked.has(host)) blocked.set(host, guard.evaluate(host).action === "BLOCK");
+        if (blocked.get(host)) socket.destroy();
+      }
+    });
     this.store = store;
     this.notifier = notifier;
   }
@@ -110,6 +115,7 @@ export class GateProxyServer {
     return {
       ...this.stats,
       activeConnections: this.sockets.size,
+      socketClose: closeStats(),
     };
   }
 
@@ -169,6 +175,7 @@ export class GateProxyServer {
   }
 
   private trackSocket(socket: net.Socket): void {
+    deferSocketClose(socket);
     this.sockets.add(socket);
     socket.setNoDelay(true);
     socket.setTimeout(120_000, () => {
@@ -176,6 +183,7 @@ export class GateProxyServer {
     });
     socket.on("close", () => {
       this.sockets.delete(socket);
+      this.protectedClients.delete(socket);
     });
     socket.on("error", () => {
       socket.destroy();
@@ -183,12 +191,13 @@ export class GateProxyServer {
   }
 
   private recordDecision(
-    decision: GuardDecision,
+    client: net.Socket, decision: GuardDecision,
     source: "proxy_http" | "proxy_connect" | "proxy_socks5"
   ): void {
     this.stats.totalRequests++;
     if (decision.isProtected) {
       this.stats.protectedRequests++;
+      if (decision.action !== "BLOCK") this.protectedClients.set(client, decision.domain);
     }
 
     if (decision.action === "BLOCK") {
@@ -208,9 +217,10 @@ export class GateProxyServer {
         exitCountry: decision.exitCountry || "",
         process: source,
       });
+      if (decision.reasonCode === "NODE_CHANGE_PENDING") return;
       this.notifier.notify(
         `${decision.reasonCode}:${decision.domain}`,
-        "ClaudeGate 已拦截直连风险！",
+        "DevDock 已拦截直连风险！",
         decision.domain,
         decision.message,
         true
@@ -269,7 +279,7 @@ export class GateProxyServer {
 
       // HTTP / HTTPS CONNECT: wait until \r\n\r\n (cap at 32KB)
       const headerEnd = firstBuf.indexOf("\r\n\r\n");
-      if (headerEnd === -1) {
+      if (headerEnd === -1 || headerEnd > 32768) {
         if (firstBuf.length > 32768) {
           dispatched = true;
           cleanup();
@@ -280,13 +290,29 @@ export class GateProxyServer {
 
       dispatched = true;
       cleanup();
-      this.handleHttp(client, firstBuf, headerEnd);
+      client.pause();
+      void this.handleHttp(client, firstBuf, headerEnd).catch(() => client.destroy());
     };
 
     client.on("data", onInitialData);
   }
 
-  private handleHttp(client: net.Socket, buf: Buffer, headerEnd: number): void {
+  // A node/mode switch can occur between watchdog ticks. Recheck before dialing.
+  private async admission(host: string): Promise<GuardDecision> {
+    const first = this.guard.evaluate(host);
+    if (!first.isProtected || first.action === "BLOCK" || !this.refreshRoute) return first;
+    const generation = this.guard.probeGeneration;
+    try { await this.refreshRoute(); }
+    catch { this.guard.invalidateNetwork(); }
+    const current = this.guard.evaluate(host);
+    if (current.action !== "BLOCK" && generation !== this.guard.probeGeneration) {
+      return { ...current, action: "BLOCK", reasonCode: "ROUTE_UNVERIFIED",
+        message: "连接建立时网络路径发生变化，请重试。", fixHint: "等待出口重新核验。" };
+    }
+    return current;
+  }
+
+  private async handleHttp(client: net.Socket, buf: Buffer, headerEnd: number): Promise<void> {
     const headerStr = buf.subarray(0, headerEnd).toString("latin1");
     const rest = buf.subarray(headerEnd + 4);
     const lines = headerStr.split("\r\n");
@@ -297,13 +323,14 @@ export class GateProxyServer {
 
     if (method === "CONNECT") {
       const { host, port } = parseTargetHostPort(target, 443);
-      if (!host) {
+      if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
         client.end("HTTP/1.1 400 Bad Request\r\n\r\n");
         return;
       }
 
-      const decision = this.guard.evaluate(host);
-      this.recordDecision(decision, "proxy_connect");
+      const decision = await this.admission(host);
+      if (client.destroyed) return;
+      this.recordDecision(client, decision, "proxy_connect");
 
       if (decision.action === "BLOCK") {
         const body = `${decision.message}\n\n${decision.fixHint}\n`;
@@ -321,7 +348,7 @@ export class GateProxyServer {
 
       // Connect to upstream Clash proxy and perform HTTP CONNECT (pure TCP pass-through, no MITM)
       const upstream = net.connect(this.config.upstreamPort, this.config.upstreamHost);
-      this.trackSocket(upstream);
+      this.trackPending(client, upstream);
 
       upstream.once("error", () => {
         if (!client.destroyed) {
@@ -330,8 +357,9 @@ export class GateProxyServer {
       });
 
       upstream.once("connect", () => {
+        const authority = net.isIPv6(host) ? `[${host}]:${port}` : `${host}:${port}`;
         upstream.write(
-          `CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: keep-alive\r\n\r\n`
+          `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\nProxy-Connection: keep-alive\r\n\r\n`
         );
       });
 
@@ -339,8 +367,8 @@ export class GateProxyServer {
       const onUpData = (chunk: Buffer) => {
         upBuf = Buffer.concat([upBuf, chunk]);
         const idx = upBuf.indexOf("\r\n\r\n");
-        if (idx === -1) {
-          if (upBuf.length > 16384) {
+        if (idx === -1 || idx > maxConnectHeader) {
+          if (upBuf.length > maxConnectHeader) {
             upstream.destroy();
             client.destroy();
           }
@@ -351,13 +379,13 @@ export class GateProxyServer {
         const upRest = upBuf.subarray(idx + 4);
         const statusLine = upHeader.split("\r\n")[0] || "";
 
-        if (!/\s200\s/.test(statusLine)) {
+        if (!connectAccepted(statusLine)) {
           client.end(`${upHeader}\r\n\r\n`);
           upstream.destroy();
           return;
         }
 
-        client.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: ClaudeGate/0.1\r\n\r\n");
+        client.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: DevDock/0.1\r\n\r\n");
         if (rest.length > 0) {
           this.stats.upBytes += rest.length;
           upstream.write(rest);
@@ -397,8 +425,9 @@ export class GateProxyServer {
       return;
     }
 
-    const decision = this.guard.evaluate(host);
-    this.recordDecision(decision, "proxy_http");
+    const decision = await this.admission(host);
+    if (client.destroyed) return;
+    this.recordDecision(client, decision, "proxy_http");
 
     if (decision.action === "BLOCK") {
       const html = renderHtmlBlockPage(decision, this.config.dashboardPort);
@@ -415,7 +444,7 @@ export class GateProxyServer {
     }
 
     const upstream = net.connect(this.config.upstreamPort, this.config.upstreamHost);
-    this.trackSocket(upstream);
+    this.trackPending(client, upstream);
 
     upstream.once("error", () => {
       if (!client.destroyed) {
@@ -440,11 +469,16 @@ export class GateProxyServer {
       }
     };
 
-    const processBuffer = () => {
+    const processBuffer = async () => {
       if (stage === "greeting") {
         if (buffer.length < 2) return;
         const nMethods = buffer[1];
         if (buffer.length < 2 + nMethods) return;
+        if (!buffer.subarray(2, 2 + nMethods).includes(0x00)) {
+          client.removeListener("data", onData);
+          client.end(Buffer.from([0x05, 0xff]));
+          return;
+        }
         // Consume greeting
         buffer = buffer.subarray(2 + nMethods);
         stage = "request";
@@ -457,7 +491,7 @@ export class GateProxyServer {
         const ver = buffer[0];
         const cmd = buffer[1];
         const atyp = buffer[3];
-        if (ver !== 0x05 || cmd !== 0x01) {
+        if (ver !== 0x05 || cmd !== 0x01 || buffer[2] !== 0) {
           client.removeListener("data", onData);
           failAndClose(0x07); // Command not supported
           return;
@@ -497,8 +531,14 @@ export class GateProxyServer {
         const leftover = buffer.subarray(addrEnd + 2);
         client.removeListener("data", onData);
 
-        const decision = this.guard.evaluate(host);
-        this.recordDecision(decision, "proxy_socks5");
+        if (!host || buffer.readUInt16BE(addrEnd) === 0) {
+          failAndClose();
+          return;
+        }
+        client.pause();
+        const decision = await this.admission(host);
+        if (client.destroyed) return;
+        this.recordDecision(client, decision, "proxy_socks5");
 
         if (decision.action === "BLOCK") {
           failAndClose(0x02); // Connection not allowed by ruleset
@@ -511,11 +551,11 @@ export class GateProxyServer {
 
     const onData = (chunk: Buffer) => {
       buffer = Buffer.concat([buffer, chunk]);
-      processBuffer();
+      void processBuffer().catch(() => client.destroy());
     };
 
     client.on("data", onData);
-    processBuffer();
+    void processBuffer().catch(() => client.destroy());
   }
 
   private forwardSocks5Upstream(
@@ -524,7 +564,7 @@ export class GateProxyServer {
     leftover: Buffer
   ): void {
     const upstream = net.connect(this.config.upstreamPort, this.config.upstreamHost);
-    this.trackSocket(upstream);
+    this.trackPending(client, upstream);
 
     let upStage: "greeting" | "reply" = "greeting";
     let upBuf = Buffer.alloc(0);
@@ -565,19 +605,24 @@ export class GateProxyServer {
           if (upBuf.length < 5) return;
           needed = 5 + upBuf[4] + 2;
         } else if (atyp === 0x04) needed = 22;
-        else needed = upBuf.length;
+        else {
+          upstream.destroy();
+          client.end(Buffer.from([5, 1, 0, 1, 0, 0, 0, 0, 0, 0]));
+          return;
+        }
 
         if (upBuf.length < needed) return;
         const replyPacket = upBuf.subarray(0, needed);
         const upLeftover = upBuf.subarray(needed);
         upstream.removeListener("data", onUpData);
 
-        client.write(replyPacket);
-        if (replyPacket[1] !== 0x00) {
+        if (replyPacket[0] !== 5 || replyPacket[2] !== 0 || replyPacket[1] !== 0x00) {
           upstream.destroy();
-          client.destroy();
+          client.end(replyPacket[0] === 5 && replyPacket[1] !== 0 ? replyPacket :
+            Buffer.from([5, 1, 0, 1, 0, 0, 0, 0, 0, 0]));
           return;
         }
+        client.write(replyPacket);
 
         if (leftover.length > 0) {
           this.stats.upBytes += leftover.length;
@@ -592,6 +637,18 @@ export class GateProxyServer {
     };
 
     upstream.on("data", onUpData);
+  }
+
+  private trackPending(client: net.Socket, upstream: net.Socket): void {
+    this.trackSocket(upstream);
+    const host = this.protectedClients.get(client);
+    if (host) this.protectedClients.set(upstream, host);
+    const abandon = () => { upstream.destroy(); };
+    client.once("close", abandon);
+    upstream.once("close", () => {
+      client.removeListener("close", abandon);
+      if (!client.destroyed && !client.writableEnded) client.end();
+    });
   }
 
   private bridgeStreams(client: net.Socket, upstream: net.Socket): void {
@@ -631,6 +688,6 @@ export class GateProxyServer {
       if (!client.destroyed) client.end();
     });
     client.once("close", closeBoth);
-    upstream.once("close", closeBoth);
+    client.resume();
   }
 }

@@ -1,4 +1,4 @@
-# ClaudeGate (claudegate)
+# DevDock (claudegate)
 
 > Native macOS & Windows menu bar/tray anti-ban proxy gate, 7-probe IP/DNS/IPv6/WebRTC leak detector, and one-click Clash Verge Rev (Mihomo) auto-fixer for Claude, Anthropic API, and Claude Code CLI. Zero TLS MITM, 0-byte fail-closed protection.
 
@@ -6,12 +6,12 @@ Repository: https://github.com/hsjx945/claudegate
 Releases: https://github.com/hsjx945/claudegate/releases/latest
 License: MIT
 Platforms: macOS 13+ (Apple Silicon arm64 & Intel x64), Windows 10/11 (x64)
-Runtime: Node.js >= 22.5 (bundled in release packages), Swift 5 (macOS), .NET WinForms (Windows)
+Runtime: Node.js ^22.13.0 || >=23.4.0 (bundled in release packages), Swift 5 (macOS), .NET WinForms (Windows)
 
-## What Problem ClaudeGate Solves
+## What Problem DevDock Solves
 Claude Web (`claude.ai`), Claude Code CLI, and Anthropic API (`api.anthropic.com`) accounts are frequently flagged or banned due to accidental direct connections, restricted-region proxy nodes (`CN`, `HK`, `MO`, `RU`, `KP`, `IR`, `BY`, `SY`, `CU`), unproxied Claude ecosystem sub-domains (`statsig.com`, `sentry.io`, `stripe.com`, `claudeusercontent.com`, `downloads.claude.ai`, `modelcontextprotocol.io`, Datadog intakes), TUN direct leaks, DNS/IPv6/WebRTC leaks, or datacenter IP reputation issues.
 
-ClaudeGate solves this by running a local **0-byte fail-closed proxy gate** (`127.0.0.1:17890`) in front of Clash Verge Rev (`127.0.0.1:7897`), a **1-second Mihomo Watchdog**, a **7-probe Network Detector** (`S/A/B/C/F` scoring), and a **One-Click Auto-Fixer** inside a native macOS menu bar app (`Swift + AppKit + WKWebView`) and web dashboard (`http://127.0.0.1:17891`).
+DevDock solves this by running a local **0-byte fail-closed proxy gate** (`127.0.0.1:17890`) in front of Clash Verge Rev (`127.0.0.1:7897`), a **1-second Mihomo Watchdog**, a **7-probe Network Detector** (`S/A/B/C/F` scoring), and a **One-Click Auto-Fixer** inside a native macOS menu bar app (`Swift + AppKit + WKWebView`) and web dashboard (`http://127.0.0.1:17891`).
 
 ## Key Architecture Facts
 - **Zero TLS MITM**: Uses pure `net.Socket` TCP passthrough for HTTP, HTTPS `CONNECT`, and SOCKS5. Never installs a root CA and never alters browser or Claude Code TLS fingerprints.
@@ -26,7 +26,7 @@ ClaudeGate solves this by running a local **0-byte fail-closed proxy gate** (`12
   - `npm start` — Starts proxy gate (`17890`), watchdog, and web dashboard (`17891`).
   - `npm run check` — Read-only pre-flight audit of Clash Verge rules and exit IP.
   - `node dist/src/index.js proxy-on` / `proxy-off` — Toggles macOS system proxy takeover via `networksetup`.
-  - `bash scripts/build-app.sh --install` — Compiles and installs `/Applications/ClaudeGate.app`.
+  - `bash scripts/build-app.sh --install` — Compiles and installs `/Applications/DevDock.app`.
 - Local REST API (`http://127.0.0.1:17891`):
   - `GET /api/status`
   - `GET /api/audit`

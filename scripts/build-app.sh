@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_NAME="ClaudeGate"
+APP_NAME="DevDock"
 APP_DIR="${ROOT_DIR}/build/${APP_NAME}.app"
 CONTENTS_DIR="${APP_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
@@ -56,10 +56,13 @@ fi
 echo "4) Compiling native Swift menu bar app (${TARGET_ARCH})..."
 swiftc -O -swift-version 5 \
   -target "${TARGET_ARCH}-apple-macos13.0" \
+  -import-objc-header "${ROOT_DIR}/macos/ResourceArchive.h" -larchive \
   -framework AppKit \
   -framework WebKit \
+  -framework ApplicationServices \
   -o "${MACOS_DIR}/${APP_NAME}" \
-  "${ROOT_DIR}/macos/ClaudeGateApp.swift"
+  "${ROOT_DIR}/macos/ResourceStore.swift" "${ROOT_DIR}/macos/GitHubBackup.swift" "${ROOT_DIR}/macos/ResourceLibrary.swift" \
+  "${ROOT_DIR}/macos/NetworkPathMonitor.swift" "${ROOT_DIR}/macos/ClaudeGateApp.swift" "${ROOT_DIR}/macos/ClaudeProcesses.swift" "${ROOT_DIR}/macos/AutoQuitManager.swift" "${ROOT_DIR}/macos/Codex/Reminder.swift"
 
 echo "5) Writing Info.plist..."
 cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
@@ -70,9 +73,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
   <key>CFBundleDevelopmentRegion</key>
   <string>zh_CN</string>
   <key>CFBundleDisplayName</key>
-  <string>ClaudeGate</string>
+  <string>DevDock</string>
   <key>CFBundleExecutable</key>
-  <string>ClaudeGate</string>
+  <string>DevDock</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
@@ -80,7 +83,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>ClaudeGate</string>
+  <string>DevDock</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -103,7 +106,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'EOF'
 EOF
 
 echo "6) Copying engine runtime files..."
-cp -R "${ROOT_DIR}/dist" "${ENGINE_DIR}/dist"
+mkdir -p "${ENGINE_DIR}/dist"
+cp -R "${ROOT_DIR}/dist/src" "${ENGINE_DIR}/dist/src"
 cp -R "${ROOT_DIR}/public" "${ENGINE_DIR}/public"
 cp "${ROOT_DIR}/package.json" "${ENGINE_DIR}/package.json"
 
@@ -123,22 +127,39 @@ else
   fi
 fi
 
-echo "7) Signing app bundle (ad-hoc)..."
-codesign --force --deep --sign - "${APP_DIR}"
+bash scripts/build-codex.sh "$TARGET_ARCH" "$RESOURCES_DIR"
+# Reuse the same signing identity across updates to preserve macOS accessibility grants.
+SIGN_IDENTITY="${CLAUDEGATE_SIGN_IDENTITY:--}"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "7) Ad-hoc signing. macOS may require a new Accessibility grant after updates."
+else
+  echo "7) Signing app with configured identity..."
+fi
+codesign --force --deep --sign "$SIGN_IDENTITY" "${APP_DIR}"
 
 echo "✅ Built ${APP_DIR}"
 
 if [[ "${DO_INSTALL}" == "1" ]]; then
-  TARGET="/Applications/${APP_NAME}.app"
-  if [[ -w "/Applications" ]]; then
-    rm -rf "${TARGET}"
-    cp -R "${APP_DIR}" "${TARGET}"
-    echo "✅ Installed to ${TARGET}"
-  else
-    mkdir -p "${HOME}/Applications"
-    TARGET="${HOME}/Applications/${APP_NAME}.app"
-    rm -rf "${TARGET}"
-    cp -R "${APP_DIR}" "${TARGET}"
-    echo "✅ Installed to ${TARGET}"
+  DEST="/Applications"
+  if [[ ! -w "$DEST" ]]; then
+    DEST="${HOME}/Applications"
+    mkdir -p "$DEST"
   fi
+  TARGET="$DEST/${APP_NAME}.app"
+  STAGE="$(mktemp -d "$DEST/.claudegate-install.XXXXXX")"
+  ditto "$APP_DIR" "$STAGE/new.app"
+  codesign --verify --deep --strict "$STAGE/new.app"
+  if [[ -e "$TARGET" ]]; then
+    mv "$TARGET" "$STAGE/previous.app"
+  fi
+  if ! mv "$STAGE/new.app" "$TARGET"; then
+    if [[ -e "$STAGE/previous.app" ]]; then mv "$STAGE/previous.app" "$TARGET"; fi
+    exit 1
+  fi
+  if [[ -e "$STAGE/previous.app" ]]; then
+    echo "Previous app saved at $STAGE/previous.app"
+  else
+    rmdir "$STAGE"
+  fi
+  echo "✅ Installed to ${TARGET}"
 fi

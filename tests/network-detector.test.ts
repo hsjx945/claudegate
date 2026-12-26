@@ -12,7 +12,7 @@ import { ExitIpProber } from "../src/exit-ip.js";
 import { GuardEngine } from "../src/guard.js";
 import { getSystemProxyStatus } from "../src/macos-proxy.js";
 import { MihomoClient, type MihomoProxy, type MihomoRule } from "../src/mihomo.js";
-import { gradeFromScore, runNetworkDetection } from "../src/network-detector.js";
+import { defaultProbeAnthropicEndpoints, gradeFromScore, runNetworkDetection } from "../src/network-detector.js";
 import { MacNotifier } from "../src/notifier.js";
 import { GateProxyServer } from "../src/proxy-server.js";
 import { Watchdog } from "../src/watchdog.js";
@@ -259,4 +259,17 @@ test("POST /api/detector/run returns report and updates /api/status detectorSumm
     await new Promise<void>((r) => mockMihomoServer.close(() => r()));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("locked detector skips all protected endpoints without dialing even the local proxy", async () => {
+  const guard = new GuardEngine(getDefaultConfig());
+  guard.setManualLock(true);
+  let connections = 0;
+  const server = net.createServer(socket => { connections++; socket.destroy(); });
+  await new Promise<void>(resolve => server.listen(0,"127.0.0.1",resolve));
+  try {
+    const report = await defaultProbeAnthropicEndpoints("127.0.0.1", (server.address() as net.AddressInfo).port, guard);
+    assert.equal(connections, 0);
+    assert.ok(report.length > 0 && report.every(endpoint => !endpoint.reachable && endpoint.error?.includes("跳过")));
+  } finally { server.close(); }
 });

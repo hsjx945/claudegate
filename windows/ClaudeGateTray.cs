@@ -17,8 +17,30 @@ namespace ClaudeGateTray
     {
         private Process _process;
         private bool _ownsProcess;
+        private bool _stopping;
         private readonly object _lock = new object();
-        private readonly string _baseUrl = "http://127.0.0.1:17891";
+        private readonly string _baseUrl = DashboardUrl();
+
+        internal static string DashboardUrl()
+        {
+            string dir = Environment.GetEnvironmentVariable("CLAUDEBAN_DATA_DIR");
+            if (string.IsNullOrWhiteSpace(dir))
+                dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claudeban");
+            try
+            {
+                string json = File.ReadAllText(Path.Combine(dir, "config.json"), Encoding.UTF8);
+                var config = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+                object port;
+                if (config != null && config.TryGetValue("dashboardPort", out port) &&
+                    port is int && (int)port >= 1024 && (int)port <= 65535)
+                    return "http://127.0.0.1:" + port;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (ArgumentException) { }
+            catch (InvalidOperationException) { }
+            return "http://127.0.0.1:17891";
+        }
 
         public string BaseUrl { get { return _baseUrl; } }
 
@@ -73,7 +95,7 @@ namespace ClaudeGateTray
         {
             lock (_lock)
             {
-                if (_process != null && !_process.HasExited) return;
+                if (_stopping || (_process != null && !_process.HasExited)) return;
                 if (IsEngineRunning())
                 {
                     _ownsProcess = false;
@@ -94,6 +116,9 @@ namespace ClaudeGateTray
                 psi.WorkingDirectory = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(entry)));
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
+                // EOF on our private pipe requests a graceful exit, including WinINet restoration.
+                psi.RedirectStandardInput = true;
+                psi.EnvironmentVariables["CLAUDEGATE_TRAY_PIPE"] = "1";
                 psi.RedirectStandardOutput = true;
                 psi.RedirectStandardError = true;
                 psi.EnvironmentVariables["CLAUDEGATE_APP_EXEC"] = Application.ExecutablePath;
@@ -121,7 +146,7 @@ namespace ClaudeGateTray
                 };
                 proc.Exited += delegate
                 {
-                    lock (_lock) { _ownsProcess = false; }
+                    lock (_lock) { if (_process == proc) _ownsProcess = false; }
                     try { writer.Dispose(); } catch { }
                 };
 
@@ -139,6 +164,7 @@ namespace ClaudeGateTray
             bool owned = false;
             lock (_lock)
             {
+                _stopping = true;
                 p = _process;
                 owned = _ownsProcess;
                 _process = null;
@@ -149,8 +175,9 @@ namespace ClaudeGateTray
             {
                 if (!p.HasExited)
                 {
-                    p.Kill();
-                    p.WaitForExit(1500);
+                    p.StandardInput.Close();
+                    // Restoration can outlive the tray. Never interrupt registry writes.
+                    p.WaitForExit(3000);
                 }
             }
             catch { }
@@ -202,13 +229,13 @@ namespace ClaudeGateTray
             _itemTraffic = MakeInfoItem("24h 流量: -");
             _itemSysProxyInfo = MakeInfoItem("系统代理: 检测中...");
 
-            _itemOpenDashboard = new ToolStripMenuItem("打开 ClaudeGate 控制台...", null, OnOpenDashboard);
+            _itemOpenDashboard = new ToolStripMenuItem("打开 DevDock 控制台...", null, OnOpenDashboard);
             _itemOpenDashboard.Font = new Font(_itemOpenDashboard.Font, FontStyle.Bold);
             _itemAutoFix = new ToolStripMenuItem("⚡ 一键修复全部安全隐患", null, OnAutoFix);
             _itemToggleProxy = new ToolStripMenuItem("🔌 系统代理接管 (17890)", null, OnToggleProxy);
             _itemProbeIp = new ToolStripMenuItem("🔄 重新检测出口 IP", null, OnProbeIp);
             _itemLaunchAtLogin = new ToolStripMenuItem("🚀 开机自动启动", null, OnToggleLaunchAtLogin);
-            _itemQuit = new ToolStripMenuItem("退出 ClaudeGate", null, OnQuit);
+            _itemQuit = new ToolStripMenuItem("退出 DevDock", null, OnQuit);
 
             _menu.Items.Add(_itemHealth);
             _menu.Items.Add(_itemClash);
@@ -227,7 +254,7 @@ namespace ClaudeGateTray
 
             _trayIcon = new NotifyIcon();
             _trayIcon.Icon = _iconWarn;
-            _trayIcon.Text = "ClaudeGate · 启动中...";
+            _trayIcon.Text = "DevDock · 启动中...";
             _trayIcon.ContextMenuStrip = _menu;
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += OnOpenDashboard;
@@ -331,6 +358,8 @@ namespace ClaudeGateTray
                     long allTotal = GetLong(traffic24h, "totalUpBytes") + GetLong(traffic24h, "totalDownBytes");
                     long blockedTotal = GetLong(gate, "dbBlockedTotal");
 
+                    string gateAddress = GetStr(gate, "proxyAddress", "127.0.0.1:17890");
+                    string upstreamAddress = GetStr(gate, "upstreamAddress", "127.0.0.1:7897");
                     bool toGate = GetBool(sysProxy, "pointingToGate");
                     bool toUpstream = GetBool(sysProxy, "pointingToUpstream");
                     bool launch = GetBool(cfg, "launchAtLogin");
@@ -342,8 +371,8 @@ namespace ClaudeGateTray
                         _itemLaunchAtLogin.Checked = launch;
                         _itemToggleProxy.Checked = toGate;
                         _itemToggleProxy.Text = toGate
-                            ? "✅ 系统代理已接入 ClaudeGate (点击恢复)"
-                            : "🔌 系统代理接管 (127.0.0.1:17890)";
+                            ? "✅ 系统代理已接入 DevDock (点击恢复)"
+                            : "🔌 系统代理接管 (" + gateAddress + ")";
 
                         if (health == "danger")
                         {
@@ -368,16 +397,16 @@ namespace ClaudeGateTray
                         _itemNode.Text = string.Format("主节点: {0} (累计拦截 {1} 次)", node, blockedTotal);
                         _itemTraffic.Text = string.Format("24h 流量: Claude {0} / 全网 {1}", FormatBytes(claudeTotal), FormatBytes(allTotal));
                         _itemSysProxyInfo.Text = toGate
-                            ? "系统代理: 已接管 (17890)"
-                            : (toUpstream ? "系统代理: 直连 Clash (7897)" : (tun ? "系统代理: 未接管 (仅 TUN)" : "⚠️ 系统代理与 TUN 均未开启"));
+                            ? "系统代理: 已接管 (" + gateAddress + ")"
+                            : (toUpstream ? "系统代理: 直连 Clash (" + upstreamAddress + ")" : (tun ? "系统代理: 未接管 (仅 TUN)" : "⚠️ 系统代理与 TUN 均未开启"));
 
-                        string tip = string.Format("ClaudeGate [{0}] {1} · {2}", cc, mode, health.ToUpperInvariant());
+                        string tip = string.Format("DevDock [{0}] {1} · {2}", cc, mode, health.ToUpperInvariant());
                         _trayIcon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
 
                         if (_lastHealth != "danger" && health == "danger")
                         {
                             try { SystemSounds.Exclamation.Play(); } catch { }
-                            _trayIcon.ShowBalloonTip(5000, "ClaudeGate 高危告警", "检测到直连或受限地区出口，访问已被阻断！", ToolTipIcon.Error);
+                            _trayIcon.ShowBalloonTip(5000, "DevDock 高危告警", "检测到直连或受限地区出口，访问已被阻断！", ToolTipIcon.Error);
                         }
                         _lastHealth = health;
                     });
@@ -387,7 +416,7 @@ namespace ClaudeGateTray
                     RunOnUiThread(delegate
                     {
                         _trayIcon.Icon = _iconWarn;
-                        _trayIcon.Text = "ClaudeGate · 引擎连接中...";
+                        _trayIcon.Text = "DevDock · 引擎连接中...";
                         _itemHealth.Text = "正在等待本地引擎响应...";
                     });
                 }
@@ -448,7 +477,7 @@ namespace ClaudeGateTray
                     RefreshStatusAsync();
                     RunOnUiThread(delegate
                     {
-                        _trayIcon.ShowBalloonTip(4000, "ClaudeGate 一键修复完成", "已检查并修复代理模式、节点与显式规则。", ToolTipIcon.Info);
+                        _trayIcon.ShowBalloonTip(4000, "DevDock 一键修复完成", "已检查并修复代理模式、节点与显式规则。", ToolTipIcon.Info);
                     });
                 }
                 catch { }
@@ -607,7 +636,7 @@ namespace ClaudeGateTray
                 {
                     try
                     {
-                        Process.Start(new ProcessStartInfo("http://127.0.0.1:17891") { UseShellExecute = true });
+                        Process.Start(new ProcessStartInfo(EngineManager.DashboardUrl()) { UseShellExecute = true });
                     }
                     catch { }
                     return;

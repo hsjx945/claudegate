@@ -40,19 +40,12 @@ export class MacNotifier {
       const safeTitle = escapeAppleScriptString(title);
       const safeSub = escapeAppleScriptString(subtitle);
       const safeMsg = escapeAppleScriptString(message);
-      const soundPart = urgent ? "" : ' sound name "Glass"';
-      const script = `display notification "${safeMsg}" with title "${safeTitle}" subtitle "${safeSub}"${soundPart}`;
-
+      // The native panel owns sound and respects the user's mute preference.
+      const script = `display notification "${safeMsg}" with title "${safeTitle}" subtitle "${safeSub}"`;
       execFile("osascript", ["-e", script], { timeout: 2500 }, () => {
         // Ignore notification errors in headless/CI contexts
       });
 
-      if (urgent) {
-        // Play system alert sound directly so urgent blocks stay audible even if banner sounds are muted
-        execFile("afplay", ["/System/Library/Sounds/Basso.aiff"], { timeout: 3000 }, () => {
-          // Ignore sound playback errors in headless/CI contexts
-        });
-      }
       return;
     }
 

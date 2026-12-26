@@ -1,8 +1,8 @@
+import { readResponse } from "./http-response.js";
 import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
-import net from "node:net";
-import tls from "node:tls";
+import { httpsRequestViaConnectProxy } from "./connect-probe.js";
 import type { AppConfig } from "./config.js";
 import type { GuardEngine } from "./guard.js";
 import type { SystemProxyStatus } from "./macos-proxy.js";
@@ -141,125 +141,26 @@ function httpGetViaProxy(
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
+        signal: AbortSignal.timeout(timeoutMs),
         hostname: proxyHost,
         port: proxyPort,
         path: targetUrl,
         method: "GET",
         headers: {
           Host: new URL(targetUrl).host,
-          "User-Agent": "ClaudeGate/0.1",
+          "User-Agent": "DevDock/0.1",
           Connection: "close",
         },
       },
       (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          if ((res.statusCode || 0) >= 400) {
-            reject(new Error(`HTTP ${res.statusCode}`));
-            return;
-          }
-          resolve(text);
-        });
+        readResponse(res, 1024 * 1024).then(text => {
+          if (res.statusCode !== 200) reject(new Error(`HTTP ${res.statusCode}`));
+          else resolve(text);
+        }, reject);
       }
     );
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Timeout (${timeoutMs}ms)`));
-    });
     req.on("error", reject);
     req.end();
-  });
-}
-
-function httpsRequestViaConnectProxy(
-  proxyHost: string,
-  proxyPort: number,
-  targetHost: string,
-  targetPath: string,
-  method = "GET",
-  timeoutMs = 5000
-): Promise<{ statusCode: number; headersRaw: string; body: string; latencyMs: number }> {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finishErr = (err: Error) => {
-      if (!settled) {
-        settled = true;
-        reject(err);
-      }
-    };
-
-    const socket = net.connect(proxyPort, proxyHost);
-    socket.setTimeout(timeoutMs, () => {
-      socket.destroy();
-      finishErr(new Error(`CONNECT timeout (${timeoutMs}ms)`));
-    });
-    socket.on("error", finishErr);
-
-    socket.once("connect", () => {
-      socket.write(
-        `CONNECT ${targetHost}:443 HTTP/1.1\r\nHost: ${targetHost}:443\r\nConnection: keep-alive\r\n\r\n`
-      );
-    });
-
-    let headerBuf = Buffer.alloc(0);
-    const onData = (chunk: Buffer) => {
-      headerBuf = Buffer.concat([headerBuf, chunk]);
-      const idx = headerBuf.indexOf("\r\n\r\n");
-      if (idx === -1) return;
-
-      socket.removeListener("data", onData);
-      const headerStr = headerBuf.subarray(0, idx).toString("utf8");
-      const statusLine = headerStr.split("\r\n")[0] || "";
-      if (!/\s200\s/.test(statusLine)) {
-        socket.destroy();
-        finishErr(new Error(`Upstream CONNECT failed: ${statusLine}`));
-        return;
-      }
-
-      const tlsSocket = tls.connect({
-        socket,
-        servername: targetHost,
-      });
-      tlsSocket.setTimeout(timeoutMs, () => {
-        tlsSocket.destroy();
-        finishErr(new Error(`TLS timeout (${timeoutMs}ms)`));
-      });
-      tlsSocket.on("error", finishErr);
-      tlsSocket.once("secureConnect", () => {
-        tlsSocket.write(
-          `${method} ${targetPath} HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: Mozilla/5.0 ClaudeGate/0.1\r\nAccept: */*\r\nConnection: close\r\n\r\n`
-        );
-      });
-
-      const respChunks: Buffer[] = [];
-      let totalBytes = 0;
-      tlsSocket.on("data", (c: Buffer) => {
-        totalBytes += c.length;
-        if (totalBytes <= 65536) {
-          respChunks.push(c);
-        }
-      });
-      tlsSocket.on("end", () => {
-        if (settled) return;
-        settled = true;
-        const full = Buffer.concat(respChunks).toString("utf8");
-        const bodyIdx = full.indexOf("\r\n\r\n");
-        const headersRaw = bodyIdx !== -1 ? full.slice(0, bodyIdx) : full;
-        const body = bodyIdx !== -1 ? full.slice(bodyIdx + 4) : "";
-        const codeMatch = headersRaw.split("\r\n")[0]?.match(/\s(\d{3})\b/);
-        const statusCode = codeMatch ? Number(codeMatch[1]) : 0;
-        resolve({
-          statusCode,
-          headersRaw,
-          body,
-          latencyMs: Date.now() - start,
-        });
-      });
-    };
-
-    socket.on("data", onData);
   });
 }
 
@@ -268,18 +169,11 @@ function directHttpsGet(urlStr: string, timeoutMs = 3500): Promise<string> {
     const req = https.get(
       urlStr,
       {
-        headers: { "User-Agent": "ClaudeGate/0.1", Connection: "close" },
-        timeout: timeoutMs,
+        headers: { "User-Agent": "DevDock/0.1", Connection: "close" },
+        signal: AbortSignal.timeout(timeoutMs),
       },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-      }
+      (res) => { readResponse(res, 1024 * 1024).then(resolve,reject); }
     );
-    req.on("timeout", () => {
-      req.destroy(new Error(`Timeout (${timeoutMs}ms)`));
-    });
     req.on("error", reject);
   });
 }
@@ -546,6 +440,10 @@ export async function defaultProbeAnthropicEndpoints(
       const leafNode = route?.leafNode || "未知";
 
       try {
+        const decision = guard.evaluate(t.host);
+        if (!decision.isProtected || decision.action === "BLOCK") {
+          throw new Error("门禁未放行，已跳过端点探测");
+        }
         const res = await httpsRequestViaConnectProxy(proxyHost, proxyPort, t.host, "/", "HEAD", 5000);
         const geoBlocked = res.statusCode === 451 || /unsupported country|region/i.test(res.body);
         return {
@@ -618,7 +516,7 @@ export async function runNetworkDetection(
       : defaultProbeIpv6Leak(config.upstreamHost, config.upstreamPort, mihomoIpv6Enabled),
     probes.probeEndpoints
       ? probes.probeEndpoints()
-      : defaultProbeAnthropicEndpoints(config.upstreamHost, config.upstreamPort, guard),
+      : defaultProbeAnthropicEndpoints("127.0.0.1", config.proxyPort, guard),
   ]);
 
   const findings: AuditFinding[] = [];
@@ -738,7 +636,7 @@ export async function runNetworkDetection(
     findings.push({
       id: "system_proxy_not_gated",
       severity: "warn",
-      title: "macOS 系统代理尚未经过 ClaudeGate 前置门禁",
+      title: "macOS 系统代理尚未经过 DevDock 前置门禁",
       detail: "当前仅靠 Clash TUN + Watchdog 事后监控；接入系统代理可实现 0 字节事前阻断。",
       fixable: true,
       fixHint: "点击「接入系统代理」或勾选一键修复中的「同时接入系统代理」。",

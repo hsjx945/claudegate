@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import type { NodeApproval } from "./node-approval.js";
 import {
   matchProtectedDomain,
   normalizeHost,
@@ -17,6 +19,11 @@ export type GuardAction = "ALLOW" | "WARN" | "BLOCK";
 
 export type GuardReasonCode =
   | "NON_PROTECTED"
+  | "MANUAL_LOCK"
+  | "ROUTE_UNVERIFIED"
+  | "REGION_MISMATCH"
+  | "REGION_UNVERIFIED"
+  | "NODE_CHANGE_PENDING"
   | "SAFE"
   | "CLASH_OFFLINE"
   | "CLASH_DIRECT_MODE"
@@ -97,20 +104,100 @@ export class GuardEngine {
     lastError: null,
   };
 
-  constructor(config: AppConfig) {
+  constructor(config: AppConfig, readonly approval?: NodeApproval, private lockFile?: string) {
+    this.locked = !!lockFile && fs.existsSync(lockFile);
     this.config = config;
+  }
+
+  private locked: boolean;
+  get manualLock() { return this.locked; }
+
+  setManualLock(value: boolean) {
+    if (value === this.locked) return;
+    if (!value && this.lockFile) fs.rmSync(this.lockFile, { force: true });
+    this.locked = value;
+    this.invalidateNetwork();
+    if (value && this.lockFile) fs.writeFileSync(this.lockFile, "locked", { mode: 0o600, flag: "wx" });
+  }
+
+  invalidateNetwork() {
+    this.verified = false;
+    this.probeGeneration++;
+    this.checkRegion();
+  }
+
+  private refreshing = false;
+  setRefreshing(value: boolean) { this.refreshing = value; this.invalidateNetwork(); }
+
+  get paused() {
+    const policy = this.regionPolicy;
+    return this.locked || this.clash.configs?.mode?.toLowerCase() === "direct" || !this.clash.connected || !this.clash.configs ||
+      !policy.actual || policy.blocked || !!this.approval?.change ||
+      this.config.bannedCountries.includes(policy.actual) ||
+      (this.config.strictMode && this.exitIp.countryJumped);
+  }
+
+  private policyListeners = new Set<() => void>();
+  onPolicyChange(fn: () => void) { this.policyListeners.add(fn); }
+  private regionListeners = new Set<() => void>();
+  private verified = false;
+  probeGeneration = 0;
+  onRegionPause(fn: () => void) { this.regionListeners.add(fn); }
+  checkRegion() {
+    if (this.paused) for (const fn of this.regionListeners) fn();
+    else for (const fn of this.policyListeners) fn();
+  }
+  get regionPolicy() {
+    const expected = this.config.preferredRegion || "";
+    const age = Date.now() - Date.parse(this.exitIp.lastCheckedAt || "");
+    const actual = this.verified && !this.refreshing && this.clash.connected && !this.exitIp.lastError && age >= 0 &&
+      age < (this.config.exitIpProbeIntervalSec + 30) * 1000
+      ? this.exitIp.current?.countryCode?.toUpperCase() || "" : "";
+    if (!/^[A-Z]{2}$/.test(actual)) return {expected, actual: "", blocked: !!expected};
+    return {expected, actual, blocked: Boolean(expected && actual !== expected)};
   }
 
   updateConfig(config: AppConfig): void {
+    if (config.upstreamPort !== this.config.upstreamPort || config.upstreamHost !== this.config.upstreamHost) {
+      this.verified = false;
+      this.probeGeneration++;
+    }
     this.config = config;
+    this.checkRegion();
   }
 
   updateClashSnapshot(snapshot: ClashSnapshot): void {
+    const old = this.getPrimaryClaudeNodeInfo().leaf;
+    const previousRules = this.clash.rules;
+    const mode = this.clash.configs?.mode;
+    const changed = this.clash.connected !== snapshot.connected ||
+      this.clash.configs?.tun?.enable !== snapshot.configs?.tun?.enable;
     this.clash = snapshot;
+    if (changed || (previousRules !== snapshot.rules &&
+        (previousRules.length !== snapshot.rules.length || previousRules.some((rule, i) => {
+          const next = snapshot.rules[i];
+          return rule.type !== next.type || rule.payload !== next.payload || rule.proxy !== next.proxy;
+        }))) ||
+        old !== this.getPrimaryClaudeNodeInfo().leaf || mode !== snapshot.configs?.mode) {
+      this.probeGeneration++;
+      this.verified = false;
+    }
+    this.checkRegion();
+    if (snapshot.connected && snapshot.configs) this.approval?.observe(this.getPrimaryClaudeNodeInfo().leaf);
   }
 
   updateExitIpState(state: ExitIpState): void {
     this.exitIp = state;
+    this.verified = true;
+    this.checkRegion();
+    const pending = this.approval?.change;
+    const region = this.regionPolicy;
+    if (pending && this.clash.connected && this.clash.configs &&
+        pending.to === this.getPrimaryClaudeNodeInfo().leaf &&
+        /^[A-Z]{2}$/.test(region.actual) && !region.blocked &&
+        !this.config.bannedCountries.includes(region.actual)) {
+      this.approval?.confirm(pending.id);
+    }
   }
 
   getClashSnapshot(): ClashSnapshot {
@@ -167,6 +254,25 @@ export class GuardEngine {
         exitIp: exitIpStr,
         exitCountry,
       };
+    }
+
+    const region = this.regionPolicy;
+    if (this.locked) {
+      return { action: "BLOCK", isProtected: true, protectedEntry: matched, domain: cleanDomain,
+        reasonCode: "MANUAL_LOCK", message: "已手动锁定 Claude 受管连接。",
+        fixHint: "在菜单栏解除锁定并重新核验。", clashMode };
+    }
+    if (region.blocked) {
+      return { action: "BLOCK", isProtected: true, protectedEntry: matched, domain: cleanDomain,
+        reasonCode: region.actual ? "REGION_MISMATCH" : "REGION_UNVERIFIED",
+        message: `默认区域 ${region.expected}，当前出口 ${region.actual || "待核验"}，受保护访问已暂停。`,
+        fixHint: "切回默认区域后将自动核验出口。", clashMode, exitCountry: region.actual };
+    }
+
+    if (this.approval?.change) {
+      return {action: "BLOCK", isProtected: true, protectedEntry: matched, domain: cleanDomain,
+        reasonCode: "NODE_CHANGE_PENDING", message: "Claude 节点已变化，访问暂停中。",
+        fixHint: "正在自动核验新出口，请检查代理连接和出口地区。", clashMode};
     }
 
     // 1. Clash Verge offline -> Fail-Closed BLOCK
@@ -248,7 +354,7 @@ export class GuardEngine {
     }
 
     // 5. Check real Exit IP country
-    if (this.exitIp.current) {
+    if (region.actual && this.exitIp.current) {
       const cc = this.exitIp.current.countryCode.toUpperCase();
       if (this.config.bannedCountries.includes(cc)) {
         return {
@@ -283,19 +389,20 @@ export class GuardEngine {
         };
       }
 
-      if (this.config.strictMode) {
-        return {
-          action: "BLOCK",
-          isProtected: true,
-          protectedEntry: matched,
-          domain: cleanDomain,
-          reasonCode: "EXIT_IP_UNKNOWN",
-          message: `严格模式已拦截 ${cleanDomain}：当前代理出口 IP 状态未知（${this.exitIp.lastError || "正在初始化探测"}）。`,
-          fixHint: "请等待出口 IP 探测完成或在控制台点击「重新检测出口 IP」。",
-          route,
-          clashMode,
-        };
-      }
+      return {
+        action: "BLOCK", isProtected: true, protectedEntry: matched, domain: cleanDomain,
+        reasonCode: "EXIT_IP_UNKNOWN",
+        message: "出口核验失败或已过期，受管访问已暂停。",
+        fixHint: "等待重新核验或检查代理分流规则。", route, clashMode,
+      };
+    }
+
+    if (route.isReject || !route.leafNode || route.leafNode !== this.getPrimaryClaudeNodeInfo().leaf) {
+      return {
+        action: "BLOCK", isProtected: true, protectedEntry: matched, domain: cleanDomain,
+        reasonCode: "ROUTE_UNVERIFIED", message: "当前域名的出口路径与核验路径不一致。",
+        fixHint: "检查此域名与 Claude 主站的分流规则。", route, clashMode,
+      };
     }
 
     // 6. Warnings (or BLOCK if strictMode is enabled)
@@ -308,7 +415,7 @@ export class GuardEngine {
         protectedEntry: matched,
         domain: cleanDomain,
         reasonCode: "EXIT_IP_JUMPED",
-        message: `${warnOrBlock === "BLOCK" ? "严格模式已拦截" : "风险预警"} ${cleanDomain}：检测到出口国家从 ${this.exitIp.previous.countryCode} (${this.exitIp.previous.ip}) 跳变为 ${this.exitIp.current.countryCode} (${this.exitIp.current.ip})，频繁跨国跳变容易触发风控！`,
+        message: `${warnOrBlock === "BLOCK" ? "门禁已拦截" : "风险预警"} ${cleanDomain}：检测到出口国家从 ${this.exitIp.previous.countryCode} (${this.exitIp.previous.ip}) 跳变为 ${this.exitIp.current.countryCode} (${this.exitIp.current.ip})，频繁跨国跳变容易触发风控！`,
         fixHint:
           "建议在 Clash Verge 为 Claude 固定单一国家/地区的优质静态节点，避免在多个国家节点间频繁切换。",
         route,
@@ -325,7 +432,7 @@ export class GuardEngine {
         protectedEntry: matched,
         domain: cleanDomain,
         reasonCode: "AUTO_PROXY_GROUP",
-        message: `${warnOrBlock === "BLOCK" ? "严格模式已拦截" : "风险预警"} ${cleanDomain}：策略组「${route.autoGroupName}」为自动测速/负载均衡模式，会自动切换节点导致 IP 跳变！`,
+        message: `${warnOrBlock === "BLOCK" ? "门禁已拦截" : "风险预警"} ${cleanDomain}：策略组「${route.autoGroupName}」为自动测速/负载均衡模式，会自动切换节点导致 IP 跳变！`,
         fixHint: `请在 Clash Verge 中将「${route.autoGroupName}」改为手动选择 (Select) 策略组，或为 Claude 单独指定固定节点。`,
         route,
         clashMode,

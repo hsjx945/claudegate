@@ -1,4 +1,5 @@
-import { loadConfig } from "./config.js";
+import { NodeApproval } from "./node-approval.js";
+import { ensureDataDir, loadConfig } from "./config.js";
 import { DashboardServer } from "./dashboard-server.js";
 import { Store } from "./db.js";
 import { ExitIpProber } from "./exit-ip.js";
@@ -7,6 +8,7 @@ import {
   enableGateSystemProxy,
   getSystemProxyStatus,
   hasManagedProxyBackup,
+  reclaimManagedProxy,
   restoreSystemProxy,
 } from "./macos-proxy.js";
 import { MihomoClient } from "./mihomo.js";
@@ -21,9 +23,9 @@ async function runCheck(): Promise<void> {
   const guard = new GuardEngine(config);
 
   const ep = mihomo.getEndpoint();
-  console.log("=== ClaudeGate 环境体检 (只读) ===");
+  console.log("=== DevDock 环境体检 (只读) ===");
   console.log(
-    `Mihomo 控制端点: ${ep.kind === "unix" ? ep.socketPath : ep.baseUrl}`
+    `Mihomo 控制端点类型: ${ep.kind}`
   );
 
   try {
@@ -55,7 +57,7 @@ async function runCheck(): Promise<void> {
   }
 
   console.log("正在通过上游代理探测真实出口 IP...");
-  const ipState = await exitIpProber.probeNow();
+  const ipState = await exitIpProber.probeNow(guard.getClashSnapshot());
   guard.updateExitIpState(ipState);
 
   if (ipState.current) {
@@ -103,10 +105,11 @@ async function runStart(): Promise<void> {
   const store = new Store();
   const mihomo = new MihomoClient(config);
   const exitIpProber = new ExitIpProber(config);
-  const guard = new GuardEngine(config);
+  const guard = new GuardEngine(config, process.platform === "darwin" && process.env.CLAUDEGATE_APP_EXEC
+    ? new NodeApproval(ensureDataDir() + "/node-approval.json") : undefined, ensureDataDir() + "/claude.lock");
   const notifier = new MacNotifier(config.notificationsEnabled);
-  const proxyServer = new GateProxyServer(config, guard, store, notifier);
   const watchdog = new Watchdog(config, mihomo, exitIpProber, guard, store, notifier);
+  const proxyServer = new GateProxyServer(config, guard, store, notifier, () => watchdog.syncOnce(true));
   const dashboard = new DashboardServer({
     config,
     mihomo,
@@ -118,14 +121,46 @@ async function runStart(): Promise<void> {
 
   const proxyPort = await proxyServer.start();
   const dashPort = await dashboard.start();
+  let proxyMonitor: NodeJS.Timeout | undefined;
+  let shuttingDown = false;
+  const shutdown = async (sig: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\n收到 ${sig}，正在安全退出 DevDock...`);
+    clearInterval(proxyMonitor);
+    watchdog.stop();
+    // Let any accepted system-proxy changes finish before inspecting their backup.
+    await Promise.all([dashboard.stop(), proxyServer.stop()]);
+    let exitCode = 0;
+    if (hasManagedProxyBackup()) {
+      try {
+        await restoreSystemProxy(proxyPort, config.upstreamPort);
+        console.log("已恢复系统代理设置。");
+      } catch (err) {
+        exitCode = 1;
+        console.error("恢复系统代理失败:", (err as Error).message);
+      }
+    }
+    store.close();
+    process.exit(exitCode);
+  };
+
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  if (process.env.CLAUDEGATE_TRAY_PIPE === "1") {
+    process.stdin.once("end", () => void shutdown("tray"));
+    process.stdin.resume();
+  }
+
   await watchdog.start();
+  if (shuttingDown) return;
 
   const clash = guard.getClashSnapshot();
   const ipState = guard.getExitIpState();
   const audit = guard.auditAllProtectedDomains();
 
   console.log("==================================================");
-  console.log("🛡️  ClaudeGate (claudeban) 已启动");
+  console.log("🛡️  DevDock (claudeban) 已启动");
   console.log(`🚪 门禁代理地址 (HTTP/HTTPS/SOCKS5): 127.0.0.1:${proxyPort}`);
   console.log(`📊 Web 控制台 & 流量面板:          http://127.0.0.1:${dashPort}`);
   console.log(`🔗 上游 Clash Verge 端口:            ${config.upstreamHost}:${config.upstreamPort}`);
@@ -154,28 +189,16 @@ async function runStart(): Promise<void> {
     `CLI 环境变量: export HTTP_PROXY=http://127.0.0.1:${proxyPort} HTTPS_PROXY=http://127.0.0.1:${proxyPort} ALL_PROXY=socks5://127.0.0.1:${proxyPort}`
   );
 
-  let shuttingDown = false;
-  const shutdown = async (sig: string) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    console.log(`\n收到 ${sig}，正在安全退出 ClaudeGate...`);
-    watchdog.stop();
-    await proxyServer.stop();
-    await dashboard.stop();
-    if (hasManagedProxyBackup()) {
-      try {
-        await restoreSystemProxy(config.proxyPort, config.upstreamPort);
-        console.log("已恢复 macOS 系统代理设置。");
-      } catch (err) {
-        console.error("恢复系统代理失败:", (err as Error).message);
-      }
-    }
-    store.close();
-    process.exit(0);
-  };
-
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  let checkingProxy = false;
+  proxyMonitor = process.platform === "darwin" ? setInterval(async () => {
+    if (checkingProxy || !hasManagedProxyBackup()) return;
+    checkingProxy = true;
+    try {
+      if (await reclaimManagedProxy(proxyPort,config.upstreamPort)) await watchdog.networkChanged();
+    } catch {
+      notifier.notify("system-proxy:drift","DevDock","系统代理接管未确认","请检查当前网络服务与系统代理。",true);
+    } finally { checkingProxy = false; }
+  }, 3000) : undefined;
 }
 
 async function main(): Promise<void> {
@@ -187,7 +210,7 @@ async function main(): Promise<void> {
   if (cmd === "proxy-on") {
     const cfg = loadConfig();
     const st = await enableGateSystemProxy(cfg.proxyPort, cfg.upstreamPort);
-    console.log(`✅ 已将 macOS (${st.activeService}) 系统代理接入 ClaudeGate 127.0.0.1:${cfg.proxyPort}`);
+    console.log(`✅ 已将 macOS (${st.activeService}) 系统代理接入 DevDock 127.0.0.1:${cfg.proxyPort}`);
     return;
   }
   if (cmd === "proxy-off") {

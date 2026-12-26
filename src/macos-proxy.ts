@@ -22,9 +22,11 @@ export interface SystemProxyStatus {
   pointingToGate: boolean;
   pointingToUpstream: boolean;
   managedByGate: boolean;
+  autoConfig?: boolean;
 }
 
 interface SavedProxyBackup {
+  winInet?: { enabled: boolean; server: string; override: string };
   service: string;
   httpEnabled: boolean;
   httpHost: string;
@@ -114,7 +116,7 @@ const WIN_RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const WIN_RUN_VALUE = "ClaudeGate";
 
 function parseWinRegValue(stdout: string, valueName: string): string {
-  const re = new RegExp(`^\\s*${valueName}\\s+REG_\\w+\\s+(.+)$`, "mi");
+  const re = new RegExp(`^\\s*${valueName}\\s+REG_\\w+[ \\t]*(.*)$`, "mi");
   const m = stdout.match(re);
   return m ? m[1].trim() : "";
 }
@@ -169,11 +171,19 @@ function parseWinProxyServer(raw: string): {
   };
 }
 
+export function parseWinInetBackup(stdout: string) {
+  const flag = parseWinRegValue(stdout, "ProxyEnable");
+  if (!/^(?:0x)?[01]$/.test(flag)) throw new Error("无法确认 WinINet 开关，未修改系统代理");
+  const server = parseWinRegValue(stdout, "ProxyServer");
+  if (server.includes("@")) throw new Error("不支持保存含凭据的代理地址");
+  return { enabled: Number(flag) === 1, server, override: parseWinRegValue(stdout, "ProxyOverride") };
+}
+
 async function refreshWinInetSettings(): Promise<void> {
   if (process.platform !== "win32") return;
   const ps =
     '$sig = \'[DllImport("wininet.dll", SetLastError=true)] public static extern bool InternetSetOption(IntPtr h, int opt, IntPtr buf, int len);\';' +
-    '$t = Add-Type -MemberDefinition $sig -Name WinInetRefresh -Namespace ClaudeGate -PassThru;' +
+    '$t = Add-Type -MemberDefinition $sig -Name WinInetRefresh -Namespace DevDock -PassThru;' +
     '$t::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null;' +
     '$t::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null;';
   await execFileAsync(
@@ -266,7 +276,9 @@ export async function getSystemProxyStatus(
     isLocal(parsed.httpHost) &&
     isLocal(parsed.httpsHost) &&
     parsed.httpPort === gatePort &&
-    parsed.httpsPort === gatePort;
+    parsed.httpsPort === gatePort &&
+    parsed.socksEnabled && isLocal(parsed.socksHost) && parsed.socksPort === gatePort &&
+    !/ProxyAuto(?:Config|Discovery)Enable\s*:\s*1/.test(scutilRes.stdout);
 
   const pointingToUpstream =
     parsed.httpEnabled &&
@@ -280,22 +292,66 @@ export async function getSystemProxyStatus(
     platform: process.platform,
     activeService,
     ...parsed,
+    autoConfig: /ProxyAuto(?:Config|Discovery)Enable\s*:\s*1/.test(scutilRes.stdout),
     pointingToGate,
     pointingToUpstream,
     managedByGate: fs.existsSync(getBackupPath()),
   };
 }
 
-export async function enableGateSystemProxy(
+// Avoid racing a deliberate restore against recovery after a Clash restart.
+let proxyQueue = Promise.resolve();
+function serialize<T>(work: () => Promise<T>): Promise<T> {
+  const result = proxyQueue.then(work);
+  proxyQueue = result.then(() => undefined, () => undefined);
+  return result;
+}
+
+export function enableGateSystemProxy(gatePort: number, upstreamPort: number) {
+  return serialize(() => applyProxy(gatePort, upstreamPort));
+}
+
+export function restoreSystemProxy(gatePort: number, upstreamPort: number) {
+  return serialize(() => restoreProxy(gatePort, upstreamPort));
+}
+
+export function mayReclaim(status: SystemProxyStatus, service: string, gate: number, upstream: number) {
+  if (status.platform !== "darwin" || !status.managedByGate || status.activeService !== service ||
+      status.pointingToGate || status.autoConfig) return false;
+  return (["http", "https", "socks"] as const).every(protocol => {
+    const host = status[`${protocol}Host`];
+    const port = status[`${protocol}Port`];
+    return !status[`${protocol}Enabled`] || (["localhost","127.0.0.1"].includes(host) &&
+      (port === gate || port === upstream));
+  });
+}
+
+export function reclaimManagedProxy(gatePort: number, upstreamPort: number) {
+  return serialize(async () => {
+    if (process.platform !== "darwin") return false;
+    const backup = readProxyBackup(getBackupPath());
+    if (!backup) return false;
+    const status = await getSystemProxyStatus(gatePort,upstreamPort);
+    if (!mayReclaim(status,backup.service,gatePort,upstreamPort)) return false;
+    await applyProxy(gatePort,upstreamPort);
+    return true;
+  });
+}
+
+async function applyProxy(
   gatePort: number,
   upstreamPort: number
 ): Promise<SystemProxyStatus> {
   if (process.platform === "win32") {
     const current = await getSystemProxyStatus(gatePort, upstreamPort);
     const backupPath = getBackupPath();
-    if (!fs.existsSync(backupPath) && !current.pointingToGate) {
+    if (!readProxyBackup(backupPath) && !current.pointingToGate) {
       ensureDataDir();
+      const { stdout } = await execFileAsync("reg", ["query", WIN_INET_KEY], {
+        timeout: 2500, windowsHide: true,
+      });
       const backup: SavedProxyBackup = {
+        winInet: parseWinInetBackup(stdout),
         service: "Windows WinINet",
         httpEnabled: current.httpEnabled,
         httpHost: current.httpHost,
@@ -307,7 +363,7 @@ export async function enableGateSystemProxy(
         socksHost: current.socksHost,
         socksPort: current.socksPort,
       };
-      fs.writeFileSync(backupPath, JSON.stringify(backup, null, 2), "utf8");
+      fs.writeFileSync(backupPath, JSON.stringify(backup, null, 2), { mode: 0o600, flag: "wx" });
     }
 
     await execFileAsync(
@@ -348,7 +404,11 @@ export async function enableGateSystemProxy(
   }
 
   const backupPath = getBackupPath();
-  if (!fs.existsSync(backupPath) && !current.pointingToGate) {
+  const previous = readProxyBackup(backupPath);
+  if (current.autoConfig || (previous && previous.service !== current.activeService)) {
+    throw new Error("检测到自动代理或网络服务变化，未覆盖现有设置。");
+  }
+  if (!previous && !current.pointingToGate) {
     ensureDataDir();
     const backup: SavedProxyBackup = {
       service: current.activeService,
@@ -362,7 +422,7 @@ export async function enableGateSystemProxy(
       socksHost: current.socksHost,
       socksPort: current.socksPort,
     };
-    fs.writeFileSync(backupPath, JSON.stringify(backup, null, 2), "utf8");
+    fs.writeFileSync(backupPath, JSON.stringify(backup, null, 2), { mode: 0o600, flag: "wx" });
   }
 
   const svc = current.activeService;
@@ -373,25 +433,54 @@ export async function enableGateSystemProxy(
   await execFileAsync("networksetup", ["-setsecurewebproxystate", svc, "on"]);
   await execFileAsync("networksetup", ["-setsocksfirewallproxystate", svc, "on"]);
 
-  return getSystemProxyStatus(gatePort, upstreamPort);
+  const updated = await getSystemProxyStatus(gatePort,upstreamPort);
+  if (!updated.pointingToGate) throw new Error("系统代理未完整接管，请检查网络服务和代理工具。");
+  return updated;
 }
 
-export async function restoreSystemProxy(
+function readProxyBackup(file: string): SavedProxyBackup | null {
+  if (!fs.existsSync(file)) return null;
+  try {
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (typeof value?.service !== "string" || !value.service.trim()) throw new Error();
+    if (value.winInet !== undefined) {
+      const { enabled, server, override } = value.winInet;
+      if (typeof enabled !== "boolean" || typeof server !== "string" || typeof override !== "string" ||
+          server.includes("@")) throw new Error();
+      return value;
+    }
+    for (const type of ["http", "https", "socks"]) {
+      const enabled = value[type + "Enabled"];
+      const host = value[type + "Host"];
+      const port = value[type + "Port"];
+      if (typeof enabled !== "boolean" || typeof host !== "string" || !Number.isInteger(port) ||
+          (enabled && (!host || port < 1 || port > 65535))) throw new Error();
+    }
+    return value;
+  } catch {
+    throw new Error("系统代理备份损坏或无法读取，已保留备份并停止恢复");
+  }
+}
+
+async function restoreProxy(
   gatePort: number,
   upstreamPort: number
 ): Promise<SystemProxyStatus> {
   if (process.platform === "win32") {
     const backupPath = getBackupPath();
-    let backup: SavedProxyBackup | null = null;
-    if (fs.existsSync(backupPath)) {
-      try {
-        backup = JSON.parse(fs.readFileSync(backupPath, "utf8")) as SavedProxyBackup;
-      } catch {
-        backup = null;
-      }
-    }
+    const backup = readProxyBackup(backupPath);
 
-    if (backup) {
+    if (backup?.winInet) {
+      const { enabled, server, override } = backup.winInet;
+      for (const [key, type, data] of [
+        ["ProxyServer", "REG_SZ", server], ["ProxyOverride", "REG_SZ", override],
+        ["ProxyEnable", "REG_DWORD", enabled ? "1" : "0"],
+      ]) {
+        await execFileAsync("reg", ["add", WIN_INET_KEY, "/v", key, "/t", type, "/d", data, "/f"],
+          { timeout: 2500, windowsHide: true });
+      }
+      fs.unlinkSync(backupPath);
+    } else if (backup) {
       await execFileAsync(
         "reg",
         [
@@ -445,14 +534,7 @@ export async function restoreSystemProxy(
     return getSystemProxyStatus(gatePort, upstreamPort);
   }
   const backupPath = getBackupPath();
-  let backup: SavedProxyBackup | null = null;
-  if (fs.existsSync(backupPath)) {
-    try {
-      backup = JSON.parse(fs.readFileSync(backupPath, "utf8")) as SavedProxyBackup;
-    } catch {
-      backup = null;
-    }
-  }
+  const backup = readProxyBackup(backupPath);
 
   const svc = backup?.service || (await detectActiveNetworkService());
   if (svc) {
@@ -605,7 +687,7 @@ export function setLaunchAtLogin(enable: boolean): boolean {
   }
 
   const execPath =
-    process.env.CLAUDEGATE_APP_EXEC || "/Applications/ClaudeGate.app/Contents/MacOS/ClaudeGate";
+    process.env.CLAUDEGATE_APP_EXEC || "/Applications/DevDock.app/Contents/MacOS/DevDock";
   fs.mkdirSync(path.dirname(plistPath), { recursive: true });
   const plistXml = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
