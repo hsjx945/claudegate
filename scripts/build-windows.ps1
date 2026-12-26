@@ -1,10 +1,13 @@
 param(
-  [string]$Version = "0.1.0"
+  [string]$Version
 )
 
 $ErrorActionPreference = "Stop"
 
 $RootDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$AppVersion = (Get-Content -Raw -Encoding UTF8 (Join-Path $RootDir "package.json") | ConvertFrom-Json).version
+if ($AppVersion -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid app version" }
+if (!$Version) { $Version = $AppVersion }
 $StageDir = Join-Path $RootDir "build\win\DevDock"
 $EngineDir = Join-Path $StageDir "engine"
 $RuntimeDir = Join-Path $StageDir "runtime"
@@ -59,11 +62,18 @@ if (-not (Test-Path $csc)) {
   throw "C# compiler not found at $csc"
 }
 $exeOut = Join-Path $StageDir "DevDock.exe"
+$versionFile = Join-Path $RootDir "build\win\Version.cs"
+@"
+[assembly: System.Reflection.AssemblyVersion("$AppVersion.0")]
+[assembly: System.Reflection.AssemblyFileVersion("$AppVersion.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("$AppVersion")]
+"@ | Set-Content -Encoding UTF8 -LiteralPath $versionFile
 & $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ "/win32icon:$IcoPath" `
   /reference:System.Windows.Forms.dll,System.Drawing.dll,System.Web.Extensions.dll `
-  "/out:$exeOut" `
+  "/out:$exeOut" $versionFile `
   (Join-Path $RootDir "windows\ClaudeGateTray.cs")
 if ($LASTEXITCODE -ne 0) { throw "csc.exe compilation failed" }
+if ((Get-Item $exeOut).VersionInfo.ProductVersion -ne $AppVersion) { throw "Incorrect Windows product version" }
 
 Write-Host "5) Copying engine & bundling portable node.exe..."
 New-Item -ItemType Directory -Force -Path (Join-Path $EngineDir "dist") | Out-Null

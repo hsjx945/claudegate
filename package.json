@@ -1,6 +1,6 @@
 {
   "name": "claudegate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Native macOS menu bar anti-ban proxy gate, 7-probe IP/DNS/IPv6/WebRTC leak detector, and one-click Clash Verge Rev (Mihomo) auto-fixer for Claude & Anthropic. Zero TLS MITM, 0-byte fail-closed.",
   "type": "module",
   "main": "dist/src/index.js",

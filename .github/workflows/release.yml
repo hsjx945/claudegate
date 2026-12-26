@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: false
         default: ""
       windows_only:
@@ -98,8 +98,11 @@ jobs:
       - name: Download Node.js darwin-x64 binary
         run: |
           NODE_VER="$(node -v)"
-          curl -fsSL "https://nodejs.org/dist/${NODE_VER}/node-${NODE_VER}-darwin-x64.tar.gz" -o node-x64.tar.gz
-          tar -xzf node-x64.tar.gz
+          ARCHIVE="node-${NODE_VER}-darwin-x64.tar.gz"
+          curl -fsSL --retry 3 --max-filesize 536870912 "https://nodejs.org/dist/${NODE_VER}/${ARCHIVE}" -o "$ARCHIVE"
+          curl -fsSL --retry 3 --max-filesize 1048576 "https://nodejs.org/dist/${NODE_VER}/SHASUMS256.txt" -o node-checksums.txt
+          grep -F "  $ARCHIVE" node-checksums.txt | shasum -a 256 -c -
+          tar -xzf "$ARCHIVE"
           echo "X64_NODE=$PWD/node-${NODE_VER}-darwin-x64/bin/node" >> "$GITHUB_ENV"
 
       - name: Build self-contained DevDock.app (x86_64)
@@ -192,35 +195,31 @@ jobs:
           TAG="$RELEASE_TAG"
           [[ "$TAG" =~ ^[[:alnum:]][[:alnum:].+_-]*$ ]] || exit 1
           VERSION="${TAG#v}"
+          test "$TAG" = "v$(jq -r .version package.json)"
           cd release-bundle
-          sha256sum DevDock-* > SHA256SUMS.txt
-          ls -lh
+          files=("DevDock-${VERSION}-macos-"{arm64,x64}.{dmg,zip} "DevDock-${VERSION}-windows-x64.zip")
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          BASE="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/DevDock-${VERSION}"
 
           cat > /tmp/release-notes.md <<EOF
-          ## DevDock ${TAG} (macOS & Windows)
+          ## DevDock ${TAG} · macOS 与 Windows
 
-          Self-contained desktop builds with bundled Node.js 22 runtime (no separate Node.js installation required).
+          | 系统 | 下载 | 安装方式 |
+          | --- | --- | --- |
+          | Mac · Apple Silicon（M 系列） | [DMG](${BASE}-macos-arm64.dmg) · [ZIP](${BASE}-macos-arm64.zip) | 打开 DMG，将 DevDock 拖到「应用程序」 |
+          | Mac · Intel | [DMG](${BASE}-macos-x64.dmg) · [ZIP](${BASE}-macos-x64.zip) | 打开 DMG，将 DevDock 拖到「应用程序」 |
+          | Windows 10 / 11 · x64 | [便携 ZIP](${BASE}-windows-x64.zip) | 完整解压，在本地可写目录双击 DevDock.exe |
 
-          ### Downloads
-          | Platform | Package | Notes |
-          | :--- | :--- | :--- |
-          | **macOS (Apple Silicon M1/M2/M3/M4)** | \`DevDock-${VERSION}-macos-arm64.dmg\` / \`.zip\` | Native Swift Menu Bar App + bundled Node runtime |
-          | **macOS (Intel x64)** | \`DevDock-${VERSION}-macos-x64.dmg\` / \`.zip\` | Native Swift Menu Bar App + bundled Node runtime |
-          | **Windows 10 / 11 (x64)** | \`DevDock-${VERSION}-windows-x64.zip\` | Native System Tray App (\`DevDock.exe\`) + bundled Node runtime |
+          三种版本均内置 Node.js 22。Mac 支持 macOS 13 及以上，Codex 模块需要 macOS 14 及以上。Windows 版提供系统托盘与网页控制台，不包含 Mac 专属模块。
 
-          ### Highlights
-          - **0-Byte Fail-Closed Proxy Gate** (\`127.0.0.1:17890\`, HTTP / HTTPS \`CONNECT\` / SOCKS5, Zero TLS MITM)
-          - **Direct / Unproxied Traffic Alerts + Audible Sound**: Warns with native desktop alerts & sound when Clash is offline, switched to Direct, TUN + System Proxy are both off, exit IP is banned, or TUN leaks occur
-          - **7-Probe Network Detector** (\`S\`–\`F\` IP purity, DNS leak, IPv6 leak, WebRTC UDP leak, Anthropic 3-endpoint checks)
-          - **One-Click Clash Verge Rev Auto-Fixer** (\`rule\` mode, \`GLOBAL\`, node switch, 29 explicit rules in \`Script.js\`, \`ipv6: false\`)
-          - **Cross-Platform System Proxy & Launch at Login**: \`networksetup\` / \`LaunchAgents\` on macOS; WinINet Registry + \`HKCU\\...\\Run\` on Windows
-
-          > **macOS Gatekeeper Note**: Unsigned ad-hoc builds may prompt on first launch; run \`xattr -cr /Applications/DevDock.app\` if macOS reports the app cannot be opened from an unidentified developer.
+          ### 使用与升级
+          - 升级前请在旧版恢复系统代理并退出，再替换应用或整个便携目录。
+          - 启动 Clash Verge Rev 并检查上游端口，默认是 7897。打开 DevDock，在菜单栏或托盘中选择系统代理接管。
+          - 控制台默认位于 http://127.0.0.1:17891/ 。系统代理指向门禁和已观察到受管请求分别显示。自行设置网络的应用可能忽略系统代理。
+          - Mac 使用临时签名，未经 Apple 公证。Windows 应用未做发行商签名。请核对随附的 [SHA256SUMS.txt](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/${TAG}/SHA256SUMS.txt)，并遵循系统安全提示。
           EOF
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" * --clobber
-            gh release edit "${TAG}" --title "DevDock ${TAG} (macOS & Windows)" --notes-file /tmp/release-notes.md
-          else
-            gh release create "${TAG}" * --title "DevDock ${TAG} (macOS & Windows)" --notes-file /tmp/release-notes.md
-          fi
+          gh release create "$TAG" "${files[@]}" SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --latest --title "DevDock ${TAG} (macOS & Windows)" \
+            --notes-file /tmp/release-notes.md
