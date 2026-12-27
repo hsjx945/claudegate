@@ -666,7 +666,7 @@ export function setLaunchAtLogin(enable: boolean): boolean {
 
     const appExec = process.env.CLAUDEGATE_APP_EXEC;
     const cmd = appExec
-      ? `"${appExec}"`
+      ? `"${appExec}" --tray`
       : `"${process.execPath}" "${path.resolve(process.argv[1] || "dist/src/index.js")}" start`;
     execFileSync("reg", ["add", WIN_RUN_KEY, "/v", WIN_RUN_VALUE, "/t", "REG_SZ", "/d", cmd, "/f"], {
       timeout: 2000,

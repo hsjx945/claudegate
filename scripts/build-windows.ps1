@@ -61,6 +61,18 @@ $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $csc)) {
   throw "C# compiler not found at $csc"
 }
+# Pin WebView2 and validate the NuGet archive before consuming the WinForms SDK.
+$sdkZip = Join-Path $RootDir 'build\webview2.zip'
+$sdk = Join-Path $RootDir 'build\win\sdk-1.0.2903.40'
+if (!(Test-Path $sdkZip)) {
+  Invoke-WebRequest -UseBasicParsing 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg' -OutFile $sdkZip
+}
+if ((Get-FileHash $sdkZip).Hash -ne 'EF128016DD1E51C59178C827ED5B8AA3322C57AFA8675D930F8109505542AD74') { throw 'WebView2 SDK hash mismatch' }
+Expand-Archive -LiteralPath $sdkZip -DestinationPath $sdk -Force
+$core = Join-Path $sdk 'lib\net462\Microsoft.Web.WebView2.Core.dll'
+$forms = Join-Path $sdk 'lib\net462\Microsoft.Web.WebView2.WinForms.dll'
+Copy-Item -LiteralPath $core,$forms,(Join-Path $sdk 'runtimes\win-x64\native\WebView2Loader.dll') -Destination $StageDir
+foreach ($doc in 'LICENSE','NOTICE') { Copy-Item (Join-Path $sdk "$doc.txt") (Join-Path $StageDir "WebView2-$doc.txt") }
 $exeOut = Join-Path $StageDir "DevDock.exe"
 $versionFile = Join-Path $RootDir "build\win\Version.cs"
 @"
@@ -68,10 +80,11 @@ $versionFile = Join-Path $RootDir "build\win\Version.cs"
 [assembly: System.Reflection.AssemblyFileVersion("$AppVersion.0")]
 [assembly: System.Reflection.AssemblyInformationalVersion("$AppVersion")]
 "@ | Set-Content -Encoding UTF8 -LiteralPath $versionFile
-& $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ "/win32icon:$IcoPath" `
-  /reference:System.Windows.Forms.dll,System.Drawing.dll,System.Web.Extensions.dll `
+& $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ "/reference:$core" "/reference:$forms" "/win32icon:$IcoPath" `
+  /reference:System.Windows.Forms.dll,System.Drawing.dll,System.Web.Extensions.dll,System.Security.dll `
   "/out:$exeOut" $versionFile `
-  (Join-Path $RootDir "windows\ClaudeGateTray.cs")
+  (Join-Path $RootDir "windows\ClaudeGateTray.cs") (Join-Path $RootDir "windows\CodexAccounts.cs") (Join-Path $RootDir "windows\Workspace.cs") (Join-Path $RootDir "windows\Usage.cs") `
+  (Join-Path $RootDir "windows\Automation.cs") (Join-Path $RootDir "windows\Cloud.cs") (Join-Path $RootDir "windows\MacLayout.cs")
 if ($LASTEXITCODE -ne 0) { throw "csc.exe compilation failed" }
 if ((Get-Item $exeOut).VersionInfo.ProductVersion -ne $AppVersion) { throw "Incorrect Windows product version" }
 
@@ -79,6 +92,7 @@ Write-Host "5) Copying engine & bundling portable node.exe..."
 New-Item -ItemType Directory -Force -Path (Join-Path $EngineDir "dist") | Out-Null
 Copy-Item -Recurse (Join-Path $RootDir "dist\src") (Join-Path $EngineDir "dist\src")
 Copy-Item -Recurse (Join-Path $RootDir "public") (Join-Path $EngineDir "public")
+Copy-Item (Join-Path $RootDir "windows\sync.mjs") (Join-Path $EngineDir "sync.mjs")
 Copy-Item (Join-Path $RootDir "package.json") (Join-Path $EngineDir "package.json")
 Copy-Item (Join-Path $RootDir "windows\README.txt") (Join-Path $StageDir "README.txt")
 Copy-Item (Join-Path $RootDir "LICENSE") (Join-Path $StageDir "LICENSE.txt")

@@ -244,6 +244,7 @@ namespace ClaudeGateTray
             _menu.Items.Add(_itemTraffic);
             _menu.Items.Add(_itemSysProxyInfo);
             _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add("打开工作台 · Codex 账号与额度...", null, delegate { CodexAccounts.Open(); });
             _menu.Items.Add(_itemOpenDashboard);
             _menu.Items.Add(_itemAutoFix);
             _menu.Items.Add(_itemToggleProxy);
@@ -257,7 +258,12 @@ namespace ClaudeGateTray
             _trayIcon.Text = "DevDock · 启动中...";
             _trayIcon.ContextMenuStrip = _menu;
             _trayIcon.Visible = true;
-            _trayIcon.DoubleClick += OnOpenDashboard;
+            CodexAccounts.Dashboard = section => OpenDashboard(section);
+            CodexAccounts.Notify = message => _trayIcon.ShowBalloonTip(6000, "DevDock · 额度提醒", message, ToolTipIcon.Warning);
+            _trayIcon.MouseClick += delegate(object sender, MouseEventArgs e) {
+                if (e.Button == MouseButtons.Left) CodexAccounts.Open();
+            };
+            var menuHandle = _menu.Handle;
 
             Thread starter = new Thread(delegate() { _engine.StartIfNeeded(); });
             starter.IsBackground = true;
@@ -400,7 +406,7 @@ namespace ClaudeGateTray
                             ? "系统代理: 已接管 (" + gateAddress + ")"
                             : (toUpstream ? "系统代理: 直连 Clash (" + upstreamAddress + ")" : (tun ? "系统代理: 未接管 (仅 TUN)" : "⚠️ 系统代理与 TUN 均未开启"));
 
-                        string tip = string.Format("DevDock [{0}] {1} · {2}", cc, mode, health.ToUpperInvariant());
+                        string tip = string.Format("DevDock [{0}] {1} · {2}", cc, mode, health.ToUpperInvariant()) + CodexAccounts.QuotaTip;
                         _trayIcon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
 
                         if (_lastHealth != "danger" && health == "danger")
@@ -408,6 +414,7 @@ namespace ClaudeGateTray
                             try { SystemSounds.Exclamation.Play(); } catch { }
                             _trayIcon.ShowBalloonTip(5000, "DevDock 高危告警", "检测到直连或受限地区出口，访问已被阻断！", ToolTipIcon.Error);
                         }
+                        CodexAccounts.Network = _itemClash.Text + "    ·    " + _itemTraffic.Text;
                         _lastHealth = health;
                     });
                 }
@@ -417,6 +424,7 @@ namespace ClaudeGateTray
                     {
                         _trayIcon.Icon = _iconWarn;
                         _trayIcon.Text = "DevDock · 引擎连接中...";
+                        CodexAccounts.Network = "正在等待本地引擎响应…";
                         _itemHealth.Text = "正在等待本地引擎响应...";
                     });
                 }
@@ -442,8 +450,13 @@ namespace ClaudeGateTray
 
         private void OnOpenDashboard(object sender, EventArgs e)
         {
+            OpenDashboard("");
+        }
+
+        private void OpenDashboard(string section)
+        {
             _engine.StartIfNeeded();
-            string url = _engine.BaseUrl;
+            string url = _engine.BaseUrl + "/" + section;
             try
             {
                 string[] browsers = new string[]
@@ -480,7 +493,9 @@ namespace ClaudeGateTray
                         _trayIcon.ShowBalloonTip(4000, "DevDock 一键修复完成", "已检查并修复代理模式、节点与显式规则。", ToolTipIcon.Info);
                     });
                 }
-                catch { }
+                catch (Exception error) {
+                    RunOnUiThread(delegate { _trayIcon.ShowBalloonTip(5000,"DevDock · 操作失败",error.Message,ToolTipIcon.Warning); });
+                }
             });
         }
 
@@ -494,7 +509,9 @@ namespace ClaudeGateTray
                     HttpPost(_engine.BaseUrl + "/api/actions/proxy", enable ? "{\"enable\":true}" : "{\"enable\":false}");
                     RefreshStatusAsync();
                 }
-                catch { }
+                catch (Exception error) {
+                    RunOnUiThread(delegate { _trayIcon.ShowBalloonTip(5000,"DevDock · 操作失败",error.Message,ToolTipIcon.Warning); });
+                }
             });
         }
 
@@ -507,7 +524,9 @@ namespace ClaudeGateTray
                     HttpPost(_engine.BaseUrl + "/api/actions/probe-ip", "{}");
                     RefreshStatusAsync();
                 }
-                catch { }
+                catch (Exception error) {
+                    RunOnUiThread(delegate { _trayIcon.ShowBalloonTip(5000,"DevDock · 操作失败",error.Message,ToolTipIcon.Warning); });
+                }
             });
         }
 
@@ -521,12 +540,19 @@ namespace ClaudeGateTray
                     HttpPut(_engine.BaseUrl + "/api/config", next ? "{\"launchAtLogin\":true}" : "{\"launchAtLogin\":false}");
                     RefreshStatusAsync();
                 }
-                catch { }
+                catch (Exception error) {
+                    RunOnUiThread(delegate { _trayIcon.ShowBalloonTip(5000,"DevDock · 操作失败",error.Message,ToolTipIcon.Warning); });
+                }
             });
         }
 
         private void OnQuit(object sender, EventArgs e)
         {
+            if (CodexAccounts.Processing)
+            {
+                _trayIcon.ShowBalloonTip(3000, "DevDock", "正在处理账号或同步任务，请等待完成后再退出。", ToolTipIcon.Info);
+                return;
+            }
             _pollTimer.Stop();
             _trayIcon.Visible = false;
             _engine.StopIfOwned();
@@ -627,23 +653,52 @@ namespace ClaudeGateTray
     internal static class Program
     {
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
-            bool createdNew;
-            using (Mutex mutex = new Mutex(true, "Local\\ClaudeGateTraySingleton", out createdNew))
+            bool accounts = Array.IndexOf(args, "--tray") < 0;
+            bool ownsWorkspace;
+            using (var workspace=new Mutex(true,@"Local\DevDockWorkbench3",out ownsWorkspace))
             {
-                if (!createdNew)
-                {
-                    try
-                    {
-                        Process.Start(new ProcessStartInfo(EngineManager.DashboardUrl()) { UseShellExecute = true });
-                    }
-                    catch { }
+                if (!ownsWorkspace) {
+                    EventWaitHandle target;
+                    if (accounts && EventWaitHandle.TryOpenExisting(@"Local\DevDockOpenWorkbench3",out target))
+                        using(target) target.Set();
                     return;
                 }
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new TrayApplicationContext());
+                bool createdNew;
+                using (Mutex mutex = new Mutex(true, @"Local\ClaudeGateTraySingleton", out createdNew))
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    using (var signal = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\DevDockOpenWorkbench3"))
+                    using (var timer = new System.Windows.Forms.Timer { Interval = 400 })
+                    {
+                        TrayApplicationContext tray=null;
+                        DateTime? released=null;
+                        timer.Tick += delegate {
+                            if (signal.WaitOne(0)) CodexAccounts.Open();
+                            if (tray!=null) return;
+                            if (released==null) {
+                                try { if (!mutex.WaitOne(0)) return; }
+                                catch (AbandonedMutexException) {}
+                                released=DateTime.UtcNow;
+                            }
+                            // Let the previous tray finish the engine's EOF shutdown.
+                            if ((DateTime.UtcNow-released.Value).TotalSeconds<4) return;
+                            tray=new TrayApplicationContext();
+                            tray.ThreadExit+=delegate { Application.ExitThread(); };
+                            CodexAccounts.Standalone=false;
+                        };
+                        timer.Start();
+                        if (!createdNew) {
+                            if (accounts) CodexAccounts.RunWorkspace();
+                            return;
+                        }
+                        tray = new TrayApplicationContext();
+                        if (accounts) CodexAccounts.Open(); else CodexAccounts.StartHidden();
+                        Application.Run(tray);
+                    }
+                }
             }
         }
     }

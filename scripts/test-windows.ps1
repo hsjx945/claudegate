@@ -5,6 +5,8 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -
     throw "Requires a GitHub-hosted Windows runner"
 }
 
+& (Join-Path $PSScriptRoot 'test-windows-workbench.ps1') -ZipPath $ZipPath
+
 function Test-SystemProxy {
     $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
     $original = Get-ItemProperty -LiteralPath $key

@@ -49,7 +49,7 @@
     "start": "node dist/src/index.js start",
     "dev": "tsc && node dist/src/index.js start",
     "check": "node dist/src/index.js check",
-    "test": "tsc && node --test dist/tests/*.test.js"
+    "test": "tsc && node --test dist/tests/*.test.js tests/windows-sync.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

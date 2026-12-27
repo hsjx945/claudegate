@@ -100,6 +100,11 @@ function discoverWindowsController(config: AppConfig): MihomoEndpoint | null {
     if (!fs.existsSync(filePath)) continue;
     try {
       const content = fs.readFileSync(filePath, "utf8");
+      // Clash Verge Rev on Windows can disable TCP and expose only a local named pipe.
+      const pipe = parseSimpleYamlScalar(content, "external-controller-pipe");
+      if (pipe === "\\\\.\\pipe\\verge-mihomo" && (!config.mihomoTcpUrl || config.mihomoTcpUrl === "http://127.0.0.1:9097")) {
+        return { kind: "unix", socketPath: pipe };
+      }
       const ec = parseSimpleYamlScalar(content, "external-controller");
       if (ec && !baseUrl.includes(ec)) {
         const normalizedHost = ec.startsWith(":") ? `127.0.0.1${ec}` : ec.replace(/^0\.0\.0\.0:/, "127.0.0.1:");
