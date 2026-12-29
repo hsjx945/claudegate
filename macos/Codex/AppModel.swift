@@ -486,6 +486,17 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var unsavedUsage: WeeklyUsage?
 
+    private func acceptedQuota(_ usage: WeeklyUsage?, id: UUID, at now: Date) -> WeeklyUsage? {
+        guard let usage else { return nil }
+        if let previous = usageStates[id]?.displayedUsage,
+           usage.conflictsWithRecentWindow(previous, fetchedAt: quotaFetchedAt[id], now: now) {
+            usageStates[id] = .stale(previous, text("usage_cached"))
+            cachedQuotaIDs.insert(id)
+            return nil
+        }
+        return usage
+    }
+
     private func performWeeklyUsageRefresh() async {
         await confirmActiveIdentity(showChecking: false)
         guard !Task.isCancelled else { return }
@@ -572,6 +583,7 @@ final class AppModel: ObservableObject {
                     tokenRefreshErrors[id] = tokenError
                     tokenRefreshPending.remove(id)
                     let previousUsage = usageStates[id]?.displayedUsage
+                    let usage = acceptedQuota(usage, id: id, at: quotaAt)
                     if let usage {
                         fresh.insert(id)
                         if id == activeAccountID, activeIdentityConfirmed, limitAlerts,
@@ -604,7 +616,7 @@ final class AppModel: ObservableObject {
                         }
                     }
                     do {
-                        if let usage { try await store.cacheWeeklyUsage(usage, profileID: id) }
+                        if let usage { try await store.cacheWeeklyUsage(usage, profileID: id, fetchedAt: quotaAt) }
                         if let activity, let fetchedAt {
                             try await store.cacheTokenActivity(
                                 activity,
@@ -828,7 +840,7 @@ final class AppModel: ObservableObject {
                 }
                 return (model, try? await codex.readAutomationUsage(profileHome: home))
             }
-            if let updated = result.1 {
+            if let updated = acceptedQuota(result.1, id: account.id, at: Date()) {
                 usageStates[account.id] = .loaded(updated)
                 cachedQuotaIDs.remove(account.id)
                 quotaFetchedAt[account.id] = Date()
@@ -1005,14 +1017,17 @@ final class AppModel: ObservableObject {
             if result.0 == "duplicate" { automationStatusKey = "automation_already_attempted"; return }
             if resume { automationStatusKey = "automation_resumed" }
             else {
-                let confirmed = result.1.map { usage in
+                let accepted = acceptedQuota(result.1, id: activeID, at: Date())
+                let confirmed = accepted.map { usage in
                     QuotaAutomationPolicy.confirmsWindow(usage, attempted: clock, now: Date())
                 } ?? false
                 automationStatusKey = confirmed ? "automation_warmed" : "automation_unconfirmed"
                 let record = WarmupRecord(attemptedAt: Date(), outcome: confirmed ? .confirmed : .unconfirmed, model: result.0)
                 warmupStatuses[activeID] = record
                 try await store.recordWarmupResult(profileID: activeID, record: record)
-                if let updated = result.1 {
+                if let updated = accepted {
+                    quotaFetchedAt[activeID] = Date()
+                    cachedQuotaIDs.remove(activeID)
                     usageStates[activeID] = .loaded(updated)
                     await recordQuota(updated, id: activeID, at: Date())
                     try await store.cacheWeeklyUsage(updated, profileID: activeID)

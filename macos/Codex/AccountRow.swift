@@ -117,14 +117,14 @@ struct AccountRow: View {
                     limitRow(
                         title: L10n.string("five_hour", language: language),
                         remainingPercent: remaining,
-                        resetsAt: usage.fiveHourResetsAt
+                        resetsAt: usage.pendingFiveHourReset(at: quotaUpdated) ? nil : usage.fiveHourResetsAt
                     )
                 }
 
                 limitRow(
                     title: usage.monthlyOnly == true ? (language == .english ? "30 days" : "30 天") : L10n.string("weekly", language: language),
                     remainingPercent: usage.remainingPercent,
-                    resetsAt: usage.resetsAt
+                    resetsAt: usage.pendingWeeklyReset(at: quotaUpdated) ? nil : usage.resetsAt
                 )
             }
         }

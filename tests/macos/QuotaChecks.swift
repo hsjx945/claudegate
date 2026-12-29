@@ -47,6 +47,21 @@ import AppKit
         precondition(!QuotaAutomationPolicy.confirmsWindow(fixed, attempted: now.addingTimeInterval(-500), now: now.addingTimeInterval(30)))
         precondition(check(18008, 100, 50, expired) == expired)
         precondition(check(18008, 98, 50, expired) == nil)
+        let idle = WeeklyUsage(remainingPercent: 100, resetsAt: now.addingTimeInterval(604805),
+            fiveHourRemainingPercent: 100, fiveHourResetsAt: now.addingTimeInterval(18005))
+        precondition(GateQuotaSummary(.loaded(idle), fetchedAt: now).windows.allSatisfy { $0.pendingReset })
+        precondition(!idle.pendingWeeklyReset(at: now.addingTimeInterval(60)))
+        let older = WeeklyUsage(remainingPercent: 70, resetsAt: now.addingTimeInterval(500000),
+            fiveHourRemainingPercent: 94, fiveHourResetsAt: now.addingTimeInterval(9000))
+        let newer = WeeklyUsage(remainingPercent: 95, resetsAt: now.addingTimeInterval(604100),
+            fiveHourRemainingPercent: 68, fiveHourResetsAt: now.addingTimeInterval(17300))
+        precondition(!older.conflictsWithRecentWindow(idle, fetchedAt: now, now: now))
+        precondition(older.conflictsWithRecentWindow(newer, fetchedAt: now, now: now))
+        precondition(!older.conflictsWithRecentWindow(newer, fetchedAt: now, now: now.addingTimeInterval(301)))
+        precondition(!newer.conflictsWithRecentWindow(older, fetchedAt: now, now: now))
+        var depleted = older
+        depleted.workspaceDepleted = true
+        precondition(!depleted.conflictsWithRecentWindow(newer, fetchedAt: now, now: now))
         var restricted = fixed
         restricted.workspaceDepleted = true
         precondition(QuotaAutomationPolicy.warmupWindow(usage:restricted, observedReset:expired, now:now) == nil)

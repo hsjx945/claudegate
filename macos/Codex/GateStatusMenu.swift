@@ -6,11 +6,12 @@ struct GateQuotaSummary {
         let label: String
         let percent: Int
         let deadline: Date?
+        var pendingReset = false
     }
     let windows: [Window]
     let notice: String?
 
-    init(_ state: UsageViewState?, cached: Bool = false) {
+    init(_ state: UsageViewState?, cached: Bool = false, fetchedAt: Date? = nil) {
         guard let usage = state?.displayedUsage else {
             windows = []
             switch state {
@@ -22,10 +23,12 @@ struct GateQuotaSummary {
         }
         var rows = [Window]()
         if usage.monthlyOnly != true, let five = usage.fiveHourRemainingPercent {
-            rows.append(Window(label: "5h", percent: five, deadline: usage.fiveHourResetsAt))
+            rows.append(Window(label: "5h", percent: five, deadline: usage.fiveHourResetsAt,
+                               pendingReset: usage.pendingFiveHourReset(at: fetchedAt)))
         }
         rows.append(Window(label: usage.monthlyOnly == true ? "30天" : "周",
-                           percent: usage.remainingPercent, deadline: usage.resetsAt))
+                           percent: usage.remainingPercent, deadline: usage.resetsAt,
+                           pendingReset: usage.pendingWeeklyReset(at: fetchedAt)))
         windows = rows
         notice = cached || state?.refreshError != nil ? "缓存" : usage.workspaceDepleted == true ? "工作区额度已用完" : nil
     }
@@ -262,7 +265,8 @@ private struct GateQuotaCard: View {
         Group {
             if let account = model.accounts.first(where: { $0.id == model.activeAccountID }),
                model.activeIdentityConfirmed, model.switchingAccount == nil {
-                let quota = GateQuotaSummary(model.usageStates[account.id], cached: model.cachedQuotaIDs.contains(account.id))
+                let quota = GateQuotaSummary(model.usageStates[account.id], cached: model.cachedQuotaIDs.contains(account.id),
+                                             fetchedAt: model.quotaFetchedAt[account.id])
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 7) {
                         Text(account.subscriptionBadge ?? "Codex")
@@ -314,7 +318,7 @@ private struct GateQuotaCard: View {
                     Capsule().fill(color).frame(width: geo.size.width * CGFloat(max(0, min(row.percent, 100))) / 100)
                 }
             }.frame(height: 5)
-            Text(countdown(row.deadline, now)).font(.system(size: 10.5)).monospacedDigit().foregroundStyle(.secondary)
+            Text(row.pendingReset ? "重置时间待确认" : countdown(row.deadline, now)).font(.system(size: 10.5)).monospacedDigit().foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity)
     }
 

@@ -22,6 +22,7 @@ private struct NoSwitch: SwitchServicing {
             *initialized*) ;;
             *initialize*) echo '{"id":0,"result":{}}' ;;
             *rateLimits*)
+              if test -e limits; then cat limits; echo; continue; fi
               if test -e change; then echo other > auth.json; fi
               echo '{"id":1,"result":{"rateLimits":{"primary":{"windowDurationMins":10080,"usedPercent":42,"resetsAt":2000000000}}}}' ;;
             *usage*) echo '{"id":1,"result":{"dailyUsageBuckets":[]}}' ;;
@@ -78,5 +79,28 @@ private struct NoSwitch: SwitchServicing {
         precondition(model.menuQuotaTitle == "周 58%" && model.menuIdentityNotice == nil)
         precondition(model.activeIdentityConfirmed && model.activeAccountID == account.id)
         print("PASS: automatic recovery without changing credentials")
+        let base = Int(Date().timeIntervalSince1970)
+        func sample(_ five: Int, _ week: Int, _ used: Int) async throws {
+            try put("limits", """
+            {"id":1,"result":{"rateLimits":{"primary":{"windowDurationMins":300,"usedPercent":\(used),"resetsAt":\(base+five)},"secondary":{"windowDurationMins":10080,"usedPercent":7,"resetsAt":\(base+week)}}}}
+            """)
+            model.refreshWeeklyUsage()
+            await model.waitForWeeklyUsageRefresh()
+        }
+        try await sample(17400, 604200, 46)
+        let receipt = model.quotaFetchedAt[account.id]
+        precondition(model.menuQuotaTitle == "5h 54% · 周 93%")
+        for _ in 0..<2 {
+            try await sample(9400, 524000, 6)
+            precondition(model.menuQuotaTitle == "5h 54% · 周 93% !")
+            precondition(model.quotaFetchedAt[account.id] == receipt)
+            let saved = try await store.loadUsageCache()
+            precondition(saved.entries.first?.usage.fiveHourRemainingPercent == 54)
+        }
+        try await sample(17399, 604201, 53)
+        precondition(model.menuQuotaTitle == "5h 47% · 周 93%")
+        try await sample(18000, 604201, 0)
+        precondition(model.menuQuotaTitle == "5h 100% · 周 93%")
+        print("PASS: alternating windows, cache integrity and recovery")
     }
 }
